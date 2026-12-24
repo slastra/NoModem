@@ -57,6 +57,15 @@ struct sss_hit {
 };
 void sss_detect(const float *x, int n, const struct pss_cand *pss, struct sss_hit *hit);
 
+/* The same (FDD, normal CP) added up over bursts a whole number of half frames apart: halves of them since the first.
+ * The hit is the first burst's subframe. */
+struct sss_sum {
+	float v[168][2];
+	int n;
+};
+void sss_sum_add(struct sss_sum *sum, const float *x, int n, const struct pss_cand *pss, int halves);
+void sss_sum_best(const struct sss_sum *sum, struct sss_hit *hit);
+
 /* One root's candidates on a burst decimated at both phases (x1: 8 raw samples later): each refined, the better
  * phase's SSS; the strongest SSS wins. 2: a cell (SSS >= CS_SSS_MIN and 1.8 x the next hypothesis); 1: maybe one
  * (>= CS_SSS_WEAK and 2 x; a weak or same-frequency cell, but strong cells 100-500 kHz away fake these with a wrong
@@ -64,6 +73,11 @@ void sss_detect(const float *x, int n, const struct pss_cand *pss, struct sss_hi
 #define CS_PSS_MIN 0.3f	/* worth an SSS (noise <= 0.26 in the probe flight) */
 #define CS_SSS_MIN 0.4f	/* noise and off-raster PSS peaks <= 0.24 on the PC */
 #define CS_SSS_WEAK 0.2f
+/* The sum over CS_SUM_N bursts: noise stays under 0.071 and 1.65 x the second best (host/search_test.c). */
+#define CS_SUM_N 6
+#define CS_SUM_MIN 0.1f
+#define CS_SUM_RATIO 1.8f
+#define CS_PSS_FOLLOW 0.2f	/* a peak worth the sum: 30 ms */
 struct cs_ident {
 	struct pss_cand pss;
 	struct sss_hit sss;

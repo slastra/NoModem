@@ -89,8 +89,33 @@ static int32_t ppb_for(int32_t ppb, float cfo_hz, int32_t khz)
 }
 
 /* The cells of one burst (each root over CS_PSS_MIN, identified by its SSS) into found (by PCI, the best kept). */
+/* PSS peaks of a round whose SSS left the cell open: looked at again by follow(). */
+struct maybe {
+	struct pss_cand pss;
+	uint64_t t_pss;
+};
+enum { maybes = 3 };
+bool scan_follow = true;
+
+static void maybe_keep(struct maybe *list, const struct pss_cand *c, uint64_t t_pss)
+{
+	int low = 0;
+	for (int i = 0; i < maybes; i++) {
+		/* The same root at the same moment of the half frame: one peak. */
+		const int64_t d = (int64_t)(t_pss - list[i].t_pss) % (int64_t)(5U * cyc_ms);
+		const bool same = list[i].pss.metric > 0 && list[i].pss.nid2 == c->nid2 &&
+				  (d < 2400 || d > (int64_t)(5U * cyc_ms) - 2400);
+		if (same) {
+			if (c->metric > list[i].pss.metric) list[i] = (struct maybe){*c, t_pss};
+			return;
+		}
+		if (list[i].pss.metric < list[low].pss.metric) low = i;
+	}
+	if (c->metric > list[low].pss.metric) list[low] = (struct maybe){*c, t_pss};
+}
+
 static int burst_cells(const struct esp_sdr_rx_burst *b, uint64_t t0, int shifts, struct cell *found, int n,
-		       int max)
+		       int max, struct maybe *open)
 {
 	struct pss_hit h;
 	const int n0 = cs_decimate(b->words, (int)b->count, 0, g_x0);
@@ -111,7 +136,15 @@ static int burst_cells(const struct esp_sdr_rx_burst *b, uint64_t t0, int shifts
 		P("\n");
 	}
 	for (int r = 0; r < 3; r++) {
-		if (h.cand[r][0].metric < CS_PSS_MIN) continue;
+		if (h.cand[r][0].metric < CS_PSS_MIN) {
+			struct pss_cand c = h.cand[r][0];
+			if (scan_follow && c.metric >= CS_PSS_FOLLOW) {
+				pss_refine(g_x0, n0, &c);
+				if (fabsf(c.cfo_hz) <= raster_half_hz)
+					maybe_keep(open, &c, t0 + (uint64_t)(raw_per_cs * c.pos + raw_per_cs - 1) * cyc_per_raw);
+			}
+			continue;
+		}
 		if (!n1) n1 = cs_decimate(b->words, (int)b->count, CS_DEC / 2, g_x1);
 		struct cs_ident id;
 		/* Beyond +-50 kHz the cell belongs to the next raster point (100 kHz away), where it is nearer 0. */
@@ -121,6 +154,8 @@ static int burst_cells(const struct esp_sdr_rx_burst *b, uint64_t t0, int shifts
 			  id.pss.metric, id.pss.cfo_hz, id.sss.metric, id.sss.second, id.pci, id.sss.sf, id.sss.layout,
 			  id.half, !sure ? "rejected" : fabsf(id.pss.cfo_hz) > raster_half_hz ? "other raster point" :
 			  sure == 2 ? "cell" : "weak (needs a MIB)");
+		if (scan_follow && sure != 2 && fabsf(id.pss.cfo_hz) <= raster_half_hz)
+			maybe_keep(open, &id.pss, t0 + (uint64_t)((id.half ? CS_DEC / 2 : 0) + raw_per_cs * id.pss.pos + raw_per_cs - 1) * cyc_per_raw);
 		if (!sure || fabsf(id.pss.cfo_hz) > raster_half_hz) continue;
 		const float *x = id.half ? g_x1 : g_x0;
 		float e = 0;
@@ -139,10 +174,13 @@ static int burst_cells(const struct esp_sdr_rx_burst *b, uint64_t t0, int shifts
 
 /* One round: 6 bursts (1.02 ms) 0.85 ms apart, modulo the PSS's 5 ms: every PSS lands with its SSS (138 us
  * together) whole in one burst. */
+static int follow(const struct maybe *q, struct cell *found, int n, int max);
+
 static int pss_round(int shifts, struct cell *found, int max)
 {
 	const uint64_t t_ref = sdr_cycles64();
 	int n = 0, fails = 0;
+	struct maybe open[maybes] = {0};
 	for (int k = 0; k < bursts; k++) {
 		struct esp_sdr_rx_burst b;
 		uint64_t t0;
@@ -153,9 +191,62 @@ static int pss_round(int shifts, struct cell *found, int max)
 			k--; /* this phase again, 5 ms later */
 			continue;
 		}
-		n = burst_cells(&b, t0, shifts, found, n, max);
+		n = burst_cells(&b, t0, shifts, found, n, max, open);
 	}
+	for (int i = 0; i < maybes; i++)
+		if (open[i].pss.metric > 0) n = follow(&open[i], found, n, max);
 	return n;
+}
+
+/* One PSS peak again in the next CS_SUM_N half frames, short bursts around it: the SSS added up names the cell when
+ * no single burst does. It still needs its MIB (weak). */
+static int follow(const struct maybe *q, struct cell *found, int n, int max)
+{
+	enum { count = 5600, lead = 2400 }; /* 350 us, the PSS at 150 us, the SSS 71 us before it */
+	const uint64_t half = (uint64_t)((int64_t)(5U * cyc_ms) * (1000000000 + (int64_t)esp_sdr_get_freq_corr_ppb()) / 1000000000);
+	struct sss_sum sum = {0};
+	struct pss_cand at = q->pss;
+	uint64_t t_pss = q->t_pss, first = 0;
+	float metric = 0, power = 0;
+	int64_t halves = 0;
+	for (int k = 0; k < CS_SUM_N + 2 && sum.n < CS_SUM_N; k++) {
+		const uint64_t now = sdr_cycles64() + cyc_ms + lead * cyc_per_raw;
+		const uint64_t ahead = now > t_pss ? (now - t_pss + half - 1) / half : 0;
+		struct esp_sdr_rx_burst b;
+		uint64_t t0;
+		t_pss += ahead * half;
+		halves += (int64_t)ahead;
+		const uint64_t start = t_pss - lead * cyc_per_raw;
+		const int64_t wait_us = (int64_t)(start - sdr_cycles64()) / 240 - 1000;
+		if (wait_us > 0) sdr_sleep_us((uint32_t)wait_us);
+		if (esp_sdr_rx_capture_at(ESP_SDR_RATE_16MSPS, count, &b, start, 3000, &t0) != 0) continue;
+		const int m = cs_decimate(b.words, (int)b.count, 0, g_x0);
+		struct pss_cand c = q->pss;
+		c.pos = (int)lroundf(((float)(int64_t)(t_pss - t0) / cyc_per_raw - (raw_per_cs - 1)) / raw_per_cs);
+		c.cfo_hz = at.cfo_hz;
+		pss_refine(g_x0, m, &c);
+		if (c.metric <= 0) continue;
+		if (first == 0) first = t_pss, halves = 0;
+		metric += c.metric;
+		if (c.metric > at.metric * 0.7f) at.cfo_hz = c.cfo_hz;
+		float e = 0;
+		for (int i = 0; i < 2 * CS_PSS_LEN; i++) e += g_x0[2 * c.pos + i] * g_x0[2 * c.pos + i];
+		power += c.metric * e / CS_PSS_LEN;
+		sss_sum_add(&sum, g_x0, m, &c, (int)(halves & 1));
+	}
+	struct sss_hit s;
+	sss_sum_best(&sum, &s);
+	const int pci = 3 * s.nid1 + q->pss.nid2;
+	const bool ok = sum.n >= 4 && s.metric >= CS_SUM_MIN && s.metric >= CS_SUM_RATIO * s.second;
+	if (scan_diag)
+		P("diag   nid2 %d followed (pss %.3f, %+.0f Hz): %d bursts, pss %.3f sss %.3f (second %.3f) PCI %d: %s\n", q->pss.nid2,
+		  q->pss.metric, q->pss.cfo_hz, sum.n, metric / (float)(sum.n ? sum.n : 1), s.metric, s.second, pci, ok ? "cell" : "nothing");
+	if (!ok) return n;
+	const float m = fminf(metric / (float)sum.n, 0.999f);
+	struct cell c = {.pci = pci, .sf = s.sf, .layout = CS_FDD_NORMAL, .sss = s.metric,
+			 .signal_db = 10.0f * log10f(power / (float)sum.n / 262144.0f + 1e-12f), .snr_db = 10.0f * log10f(m / (1.0f - m)),
+			 .cfo_hz = at.cfo_hz, .t_pss = first, .weak = true};
+	return scan_keep(found, n, max, &c);
 }
 
 /* Receive trigger bias, as phy10: 7.5 us trigger latency + 1.25 us into the CP. */
