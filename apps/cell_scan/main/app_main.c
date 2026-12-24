@@ -144,7 +144,7 @@ static void cmd_nr(char **w, int n)
 static bool needs_radio(const char *c)
 {
 	return !strcmp(c, "scan") || !strcmp(c, "nr") || !strcmp(c, "lock") || !strcmp(c, "selftest") ||
-	       !strcmp(c, "diag") || !strcmp(c, "gain");
+	       !strcmp(c, "diag") || !strcmp(c, "gain") || !strcmp(c, "lpf");
 }
 
 static bool run(char **w, int n)
@@ -168,6 +168,7 @@ static bool run(char **w, int n)
 		scan_print(g_cells, g_n);
 	}
 	else if (!strcmp(w[0], "gain") && n == 2) P("gain %s: %d\n", w[1], esp_sdr_rx_set_gain(atoi(w[1])));
+	else if (!strcmp(w[0], "lpf") && n == 2) P("lpf %s: %d\n", w[1], esp_sdr_rx_set_lpf(atoi(w[1])));
 	else if (!strcmp(w[0], "ppb") && n == 2) P("ppb %s: %d\n", w[1], esp_sdr_set_freq_corr_ppb(atoi(w[1])));
 	else if (!strcmp(w[0], "heap"))
 		P("heap int_free=%u int_min=%u int_largest=%u psram_free=%u stack_unused=%u\n",
@@ -196,8 +197,8 @@ static void scan_task(void *arg)
 	int rc = pusch_arena_init();
 	if (rc == 0) rc = esp_sdr_set_freq_corr_ppb(ppb);
 	if (rc == 0) rc = esp_sdr_init();
-	if (rc == 0) rc = esp_sdr_rx_set_lpf(0);
-	if (rc == 0) rc = esp_sdr_rx_set_gain(40);
+	if (rc == 0) rc = esp_sdr_rx_set_lpf(SCAN_RX_LPF);
+	if (rc == 0) rc = esp_sdr_rx_set_gain(SCAN_RX_GAIN);
 	if (rc == 0) rc = scan_init(NULL);
 	light_init();
 	g_start_rc = rc;

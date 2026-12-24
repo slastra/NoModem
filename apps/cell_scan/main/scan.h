@@ -60,6 +60,10 @@ void nr_scan(int band, int32_t khz, bool xtal_known);
 /* The band of a downlink frequency (the common one when bands overlap), 0 if none. */
 int scan_band(int32_t khz);
 
+/* Receive gain index and analog low-pass code. The 16 MS/s captures fold in what is 16, 32 and 48 MHz away, noise
+ * too, so the filter is narrow: with gain 40 and the widest filter (0), one weak cell measured 5 dB lower SNR. */
+enum { SCAN_RX_GAIN = 52, SCAN_RX_LPF = 48 };
+
 /* The crystal: the strongest cell's offset measured again (4 subframes); 0 and *ppb, or -1 (no cell with a MIB). */
 int scan_xtal_measure(const struct cell *cells, int n, int32_t *ppb, int *which);
 void scan_print(const struct cell *c, int n);

@@ -394,6 +394,7 @@ static void details(struct cell *c)
 			if (scan_diag && c->sib1) read_sib2_diag(c, frame_start, &b);
 		} else if ((c->nprb == 75 || c->nprb == 100) && c->ports != 1 && !c->sib1_no_mem)
 			read_sib1_20(c, frame_start, c->xtal_ok ? 0.0f : cfo);
+		(void)esp_sdr_rx_set_lpf(SCAN_RX_LPF); /* lte20 leaves its own */
 		if (scan_diag) read_sfn_diag(c, frame_start, &b);
 #endif
 	}
