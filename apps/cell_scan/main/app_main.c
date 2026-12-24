@@ -15,6 +15,7 @@
 
 #include "lab_shell.h"
 #include "lte_phy_internal.h"
+#include "light.h"
 #include "scan.h"
 #include "sdr_os.h"
 
@@ -198,6 +199,7 @@ static void scan_task(void *arg)
 	if (rc == 0) rc = esp_sdr_rx_set_lpf(0);
 	if (rc == 0) rc = esp_sdr_rx_set_gain(40);
 	if (rc == 0) rc = scan_init(NULL);
+	light_init();
 	g_start_rc = rc;
 	if (rc != 0) P("cell_scan: start failed (%d)\n", rc);
 	else P("cell_scan: ready; crystal %ld ppb (%s). Commands: scan [band | from to], nr [band | MHz], lock <MHz> [PCI], "

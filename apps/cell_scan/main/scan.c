@@ -14,6 +14,7 @@
 #include <esp_sdr/esp_sdr_rx.h>
 
 #include "lte_phy_internal.h"
+#include "light.h"
 #include "scan.h"
 #include "candidates.h"
 #include "lte20.h"
@@ -431,6 +432,7 @@ int scan_run(const int32_t (*ranges)[2], int nranges, int step, int shifts, stru
 		  (long)(ranges[r][1] / 1000), (long)(ranges[r][1] % 1000 / 100));
 		for (int32_t khz = ranges[r][0]; khz <= ranges[r][1]; khz += step, points++) {
 			if ((stopped = scan_stop(khz, n, max))) break;
+			light_scanning(n);
 			if (scan_tune(khz) != 0) {
 				unreachable++;
 				continue;
@@ -450,6 +452,7 @@ int scan_run(const int32_t (*ranges)[2], int nranges, int step, int shifts, stru
 				if (found[i].weak && !found[i].nprb) continue; /* not confirmed by a MIB */
 				const bool again = j < n;
 				out[j] = found[i];
+				light_found();
 				P("scan: cell at %ld.%ld MHz PCI %d%s\n", (long)(khz / 1000), (long)(khz % 1000 / 100),
 				  found[i].pci, found[i].nprb ? "" : " (no MIB)");
 				if (found[i].xtal_ok && labs(found[i].ppb) <= SCAN_XTAL_MAX_PPB && shifts > 3) { /* the crystal is known now: a narrower search */
@@ -462,6 +465,7 @@ int scan_run(const int32_t (*ranges)[2], int nranges, int step, int shifts, stru
 			if (points % 100 == 99) P("scan: %ld.%ld MHz, %d cells\n", (long)(khz / 1000), (long)(khz % 1000 / 100), n);
 		}
 	}
+	light_done(n);
 	qsort(out, (size_t)n, sizeof(*out), by_khz);
 	P("scan: %d points (%d not tunable), %d cells, %.0f s\n", points, unreachable, n,
 	  (double)(esp_timer_get_time() - t) / 1e6);
@@ -518,8 +522,10 @@ void scan_lock(int32_t khz, int pci, int shifts)
 		for (int i = 0; i < n; i++)
 			if ((pci < 0 || f[i].pci == pci) && (b < 0 || f[i].signal_db > f[b].signal_db)) b = i;
 		if (b < 0) {
+			light_lost();
 			P("lock: no cell%s\n", pci < 0 ? "" : " with this PCI");
 		} else if (!real_cell(&f[b])) {
+			light_lost();
 			P("lock: PCI %3d here is an image of a cell 16, 32 or 48 MHz away\n", f[b].pci);
 		} else {
 			char bar[21];
@@ -527,12 +533,14 @@ void scan_lock(int32_t khz, int pci, int shifts)
 			memset(bar, '#', (size_t)k);
 			memset(bar + k, '.', (size_t)(20 - k));
 			bar[20] = 0;
+			light_snr(f[b].snr_db);
 			P("lock: PCI %3d signal %6.1f dB (relative) SNR %5.1f dB [%s] offset %+6.0f Hz\n", f[b].pci,
 			  f[b].signal_db, f[b].snr_db, bar, f[b].cfo_hz);
 		}
 		const int64_t left = 1000000 - (esp_timer_get_time() - t);
 		if (left > 0) sdr_sleep_us((uint32_t)left);
 	}
+	light_lost();
 	P("lock: stopped\n");
 }
 

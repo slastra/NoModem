@@ -4,4 +4,11 @@ menu "cell_scan"
         default y
         help
             Marks a receive-only image (scripts/lab/fly.sh SCAN=1 flies it without the lab cell or a SIM).
+    config CELL_SCAN_LIGHT_GPIO
+        int "GPIO of the RGB LED (WS2812), -1 for none"
+        range -1 48
+        default 48
+        help
+            The Super Mini S3 and many dev kits have one on GPIO 48.
+
 endmenu
