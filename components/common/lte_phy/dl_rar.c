@@ -73,6 +73,7 @@ float esp_sdr_dl_get_cfo(void) { return g_cfo_hz; }
  * carrier's centre: with 20 counts on a weak signal the data blocks there fail from 2.3 kHz on, the DCIs do not. */
 static float g_dc_i, g_dc_q;
 
+bool g_mib_flat; /* tests only: every RE pair of the MIB and SI weighted the same, as before */
 /* sc16 block-float FFT path: the fast path scales the resampled td to int16, runs fft1024_fwd_sc16 (~4x the
  * float kernel) and widens back; other demods use the float FFT. */
 static inline cplxf grid_at(const cplxf* fd, int used_sc);   /* defined below */
@@ -354,6 +355,7 @@ static struct {
 	int16_t *bits;
 	int K;
 	bool on;
+	float power;	/* the channel's, which bits is scaled by */
 } si_soft;
 
 void esp_sdr_si_combine(bool on)
@@ -362,17 +364,20 @@ void esp_sdr_si_combine(bool on)
 	si_soft.K = 0;
 }
 
-static void si_soft_add(int16_t *wb, int Ncb, int K)
+/* The noise is about the same in every copy, so a copy counts by its channel's power. */
+static void si_soft_add(int16_t *wb, int Ncb, int K, float power)
 {
 	if (si_soft.K != K) return;
+	const float ratio = power > 0 && si_soft.power > 0 ? si_soft.power / power : 1.0f;
+	const int gain = (int)(256.0f * fminf(ratio, 16.0f) + 0.5f);
 	for (int i = 0; i < Ncb; i++) {
-		const int now = wb[i] == 10000 ? 0 : wb[i], sum = now + si_soft.bits[i];
+		const int now = wb[i] == 10000 ? 0 : wb[i], sum = now + si_soft.bits[i] * gain / 256;
 
 		if (wb[i] != 10000 || si_soft.bits[i]) wb[i] = (int16_t)(sum > 2000 ? 2000 : sum < -2000 ? -2000 : sum);
 	}
 }
 
-static void si_soft_keep(const int16_t *wb, int Ncb, int K)
+static void si_soft_keep(const int16_t *wb, int Ncb, int K, float power)
 {
 	si_soft.K = 0;
 	if (Ncb > SI_SOFT_MAX) return;
@@ -380,6 +385,7 @@ static void si_soft_keep(const int16_t *wb, int Ncb, int K)
 	if (!si_soft.bits) return;
 	for (int i = 0; i < Ncb; i++) si_soft.bits[i] = wb[i] == 10000 ? 0 : wb[i];
 	si_soft.K = K;
+	si_soft.power = power;
 }
 
 static int pdsch_decode(const uint32_t* words, int n, int start, int subframe, int rb_start,
@@ -465,6 +471,21 @@ static int pdsch_decode(const uint32_t* words, int n, int start, int subframe, i
 	int offset[NSYM];
 	sym_offsets(offset);
 	int kidx_in=0;
+	/* Any-cell builds: soft bits weighted by their pair's channel, scaled by the mean power (of a pair's summed
+	 * channels, as sfbc_soft's): a faded PRB counts for less. */
+	float power = 0;
+#if CONFIG_LTE_PHY_ANY_CELL
+	if (control && !g_mib_flat) {
+		const int lo = sc0 / 6, hi = MIN((sc0 + nsc) / 6, NCRS);
+		for (int i = lo; i < hi; i++) {
+			power += crealf(control->h0[i] * conjf(control->h0[i])) + crealf(control->h1[i] * conjf(control->h1[i]));
+			if (FOUR_PORTS) power += crealf(g_h2[i] * conjf(g_h2[i])) + crealf(g_h3[i] * conjf(g_h3[i]));
+		}
+		power *= (FOUR_PORTS ? 2.0f : 4.0f) / (float)MAX(hi - lo, 1);
+	}
+#endif
+	const bool weighted = power > 0;
+	const float soft_scale = weighted ? 40.0f / power : 20.0f;
 	int pair = 0;   /* RE pairs so far: with 4 ports, even ones are on ports 0/2, odd ones on 1/3 */
 	for (int l=cfi; l<14; l++){
 		/* Uncaptured observations keep their zero LLRs. */
@@ -496,9 +517,9 @@ static int pdsch_decode(const uint32_t* words, int n, int start, int subframe, i
 				}
 				if (FOUR_PORTS)
 					sfbc_fstd(grid_at(grid, first), grid_at(grid, kabs), control->h0, control->h1,
-						  first, kabs, pair & 1, bits, true);
+						  first, kabs, pair & 1, bits, !weighted);
 				else
-					sfbc_pair(grid, control->h0, control->h1, first, kabs, bits, true);
+					sfbc_pair(grid, control->h0, control->h1, first, kabs, bits, !weighted);
 				pair++;
 				first = -1;
 				nbits = 4;
@@ -510,7 +531,7 @@ static int pdsch_decode(const uint32_t* words, int n, int start, int subframe, i
 			for (int bi=0; bi<nbits; bi++){
 				if (seqpos>=128){ srsran_sequence_state_gen_f(&sq,1.0f,seqblk,128); seqpos=0; }
 				float s = seqblk[seqpos++];   /* +1 (bit0) or -1 (bit1) */
-				float llr = -bits[bi] * s * 20.0f;   /* descramble (xor->*s) + QPSK convention (bit1->+LLR) */
+				float llr = -bits[bi] * s * soft_scale;   /* descramble (xor->*s) + QPSK convention (bit1->+LLR) */
 				while (rm_isdummy(jp, K_p, nrows, ndummy)) {
 					if (++jp == Ncb) jp = 0;
 				}
@@ -525,8 +546,8 @@ static int pdsch_decode(const uint32_t* words, int n, int start, int subframe, i
 demap_done:;
 	pusch_arena_rewind(mk);   /* free dft/td/ref/sbuf/invh; wb persists */
 	if (control && control->combine) { /* kept now, as wb is reused; a block that decodes clears it */
-		si_soft_add(wb, Ncb, K);
-		si_soft_keep(wb, Ncb, K);
+		si_soft_add(wb, Ncb, K, power);
+		si_soft_keep(wb, Ncb, K, power);
 	}
 	/* finalize dematch -> decoder input */
 	int16_t* demi = pusch_arena_alloc(sizeof(int16_t) * (outlen + 16));
@@ -2306,7 +2327,6 @@ int esp_sdr_msg4_from_capture(const uint32_t *words, int n, int start, int subfr
 	return rc < 0 ? rc : crc ? grant.K / 8 - ESP_SDR_RAR_CRC_BYTES : 0;
 }
 
-bool g_mib_flat; /* tests only: every pair weighted the same, as before */
 #if CONFIG_LTE_PHY_ANY_CELL
 /* The MIB over several frames: its 24 bits differ only in the SFN's upper 8 (one more every 4 frames), its 4
  * scramblings tell the frame of the 4. Each failed try keeps its 120 LLRs per scrambling and port layout; the sum is
