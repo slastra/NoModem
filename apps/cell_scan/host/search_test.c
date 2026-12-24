@@ -2,7 +2,6 @@
 /* The cell search on the PC: weak cells through the scan's one-burst rule and through the sum over bursts, and noise.
  *   cc -O2 -ffast-math -Wall -Wextra -I../main -o /tmp/search_test search_test.c ../main/pss.c ../main/sss.c ../main/synth.c -lm
  *   /tmp/search_test [trials] */
-#include <complex.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -10,22 +9,41 @@
 
 #include "cell_search.h"
 
-void fft1024_fwd(float *d)
+/* Fixed-point radix-2 1024-pt FFT matching lte_phy's fft1024_fwd_sc16 (esp-dsp sc16: Q15 twiddles, /2 per stage). */
+void fft1024_fwd_sc16(int16_t *d)
 {
-	float complex *x = (float complex *)d;
+	static int16_t tw[1024]; /* cos, -sin of 2 pi k / 1024, Q15 */
+	if (!tw[0]) {
+		for (int k = 0; k < 512; k++) {
+			const double a = -2.0 * M_PI * (double)k / 1024.0;
+			tw[2 * k] = (int16_t)llround(32767.0 * cos(a));
+			tw[2 * k + 1] = (int16_t)llround(32767.0 * sin(a));
+		}
+	}
 	for (int i = 1, j = 0; i < 1024; i++) {
 		int b = 512;
 		for (; j & b; b >>= 1) j ^= b;
 		j ^= b;
-		if (i < j) { const float complex t = x[i]; x[i] = x[j]; x[j] = t; }
+		if (i < j) {
+			const int16_t tr = d[2 * i], ti = d[2 * i + 1];
+			d[2 * i] = d[2 * j], d[2 * i + 1] = d[2 * j + 1];
+			d[2 * j] = tr, d[2 * j + 1] = ti;
+		}
 	}
 	for (int len = 2; len <= 1024; len <<= 1) {
-		const float complex w = cexpf(-2.0f * (float)M_PI * I / (float)len);
+		const int half = len >> 1, stride = 1024 / len;
 		for (int i = 0; i < 1024; i += len) {
-			float complex t = 1;
-			for (int k = 0; k < len / 2; k++, t *= w) {
-				const float complex u = x[i + k], v = x[i + k + len / 2] * t;
-				x[i + k] = u + v, x[i + k + len / 2] = u - v;
+			for (int k = 0; k < half; k++) {
+				const int a = 2 * (i + k), b = 2 * (i + k + half);
+				const int32_t wr = tw[2 * k * stride], wi = tw[2 * k * stride + 1];
+				const int32_t br = d[b], bi = d[b + 1];
+				const int32_t tr = (br * wr - bi * wi) >> 15;
+				const int32_t ti = (br * wi + bi * wr) >> 15;
+				const int32_t ur = d[a], ui = d[a + 1];
+				d[a] = (int16_t)((ur + tr) >> 1);
+				d[a + 1] = (int16_t)((ui + ti) >> 1);
+				d[b] = (int16_t)((ur - tr) >> 1);
+				d[b + 1] = (int16_t)((ui - ti) >> 1);
 			}
 		}
 	}

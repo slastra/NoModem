@@ -356,8 +356,8 @@ static int read_mib(struct cell *c, uint64_t *frame_start, struct esp_sdr_rx_bur
 		esp_sdr_dl_set_ports(mib.ports);
 		if (mib.nprb == 50 && mib.ports != 1 && esp_sdr_cell_regs_build(c->pci, mib.phich_res, mib.phich_ext) != 0)
 			return -EINVAL;
-		/* The 15/20 MHz decoder only with PSRAM: without it, its ~40 KB would come from internal RAM. */
-		if ((mib.nprb == 75 || mib.nprb == 100) && mib.ports != 1 &&
+		/* The 5/15/20 MHz decoder only with PSRAM: without it, its ~40 KB would come from internal RAM. */
+		if ((mib.nprb == 25 || mib.nprb == 75 || mib.nprb == 100) && mib.ports != 1 &&
 		    (heap_caps_get_total_size(MALLOC_CAP_SPIRAM) == 0 ||
 		     lte20_cell_set(c->pci, mib.ports, mib.phich_res, mib.phich_ext, mib.nprb) != 0))
 			c->sib1_no_mem = true;
@@ -411,8 +411,8 @@ static void read_sib1(struct cell *c, uint64_t frame_start, struct esp_sdr_rx_bu
 	esp_sdr_si_combine(false); /* other messages must not be added to it */
 }
 
-/* SIB1 of a 15 or 20 MHz cell: lte20's 40 MS/s subframe capture, timed from the MIB's frame (its first capture finds the
- * pipeline offset and the offset left), then its control region and PDSCH. */
+/* SIB1 of a 5, 15 or 20 MHz cell: lte20's 40 MS/s subframe capture, timed from the MIB's frame (its first capture
+ * finds the pipeline offset and the offset left), then its control region and PDSCH. */
 static void read_sib1_20(struct cell *c, uint64_t frame_start, float cfo)
 {
 	const struct lte20_cell from_mib = {
@@ -428,9 +428,10 @@ static void read_sib1_20(struct cell *c, uint64_t frame_start, float cfo)
 		uint8_t payload[256];
 		const int len = lte20_rx_block(&cell, sf, 0xffff, payload, sizeof(payload), &control);
 		if (scan_diag)
-			P("diag   SIB1 20 MHz try %d: %d (CFI %d, PCFICH %.2f, SNR %.1f dB) format %d tbs %d prb %d rv %d level %d\n",
-			  attempt, len, control.cfi, control.pcfich_quality, control.snr_db, control.dl_found ? control.dl.format : 0,
-			  control.dl.tbs, control.dl.nprb, control.dl.rv, control.dl.aggregation);
+			P("diag   SIB1 %g MHz try %d: %d (CFI %d, PCFICH %.2f, SNR %.1f dB) format %d tbs %d prb %d rv %d level %d\n",
+			  c->nprb / 5.0, attempt, len, control.cfi, control.pcfich_quality, control.snr_db,
+			  control.dl_found ? control.dl.format : 0, control.dl.tbs, control.dl.nprb, control.dl.rv,
+			  control.dl.aggregation);
 		c->sib1 = len > 0 && sib1_cell(payload, len, &c->si) == 0;
 		/* The first capture's lock sets the engine's offset for good: a false one fails every try. */
 		missed = control.dl_found ? 0 : missed + 1;
@@ -527,7 +528,7 @@ static void details(struct cell *c)
 			esp_sdr_dl_set_cfo(c->xtal_ok ? 0.0f : cfo);
 			read_sib1(c, frame_start, &b);
 			if (scan_diag && c->sib1) read_sib2_diag(c, frame_start, &b);
-		} else if ((c->nprb == 75 || c->nprb == 100) && c->ports != 1 && !c->sib1_no_mem)
+		} else if ((c->nprb == 25 || c->nprb == 75 || c->nprb == 100) && c->ports != 1 && !c->sib1_no_mem)
 			read_sib1_20(c, frame_start, c->xtal_ok ? 0.0f : cfo);
 		(void)esp_sdr_rx_set_lpf(SCAN_RX_LPF); /* lte20 leaves its own */
 		if (scan_diag) read_sfn_diag(c, frame_start, &b);
@@ -706,10 +707,10 @@ void scan_print(const struct cell *c, int n)
 			plmns(c, p, sizeof(p));
 			snprintf(details, sizeof(details), "PLMN %s TAC %u cell %u%s", p, c->si.tac, c->si.cell_id,
 				 c->si.barred ? " barred" : "");
-		} else if (c->nprb != 50 && c->nprb != 75 && c->nprb != 100) {
-			snprintf(details, sizeof(details), "details: 10, 15 and 20 MHz cells only for now");
+		} else if (c->nprb != 25 && c->nprb != 50 && c->nprb != 75 && c->nprb != 100) {
+			snprintf(details, sizeof(details), "details: 5, 10, 15 and 20 MHz cells only for now");
 		} else if (c->sib1_no_mem) {
-			snprintf(details, sizeof(details), "details: 15/20 MHz cells need a board with PSRAM");
+			snprintf(details, sizeof(details), "details: 5/15/20 MHz cells need a board with PSRAM");
 		} else if (c->ports == 1) {
 			snprintf(details, sizeof(details), "details: 2- and 4-port cells only for now");
 		} else {
