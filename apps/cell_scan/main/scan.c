@@ -611,6 +611,32 @@ static bool scan_stop(int32_t khz, int n, int max)
 	return true;
 }
 
+/* Cells heard but not read in full: a few more looks, as signals this weak come and go within a second. */
+static void again(struct cell *out, int n, int shifts)
+{
+	for (int look = 0; look < 6; look++) {
+		for (int i = 0; i < n; i++) {
+			struct cell *c = &out[i], found[6];
+			/* What the board or this decoder cannot read stays as it is. */
+			if (c->sib1 || c->sib1_no_mem || c->layout != CS_FDD_NORMAL || c->ports == 1 || (c->nprb > 0 && c->nprb < 25)) continue;
+			if (sdr_console_getc() >= 0) return;
+			if (scan_tune(c->khz) != 0) continue;
+			const int k = pss_round(shifts, found, 6);
+			for (int j = 0; j < k; j++) {
+				if (found[j].pci != c->pci) continue;
+				found[j].khz = c->khz;
+				found[j].band = c->band;
+				details(&found[j]);
+				if (found[j].sib1 || (found[j].nprb && !c->nprb)) {
+					*c = found[j];
+					P("scan: %ld.%ld MHz PCI %d read on another look\n", (long)(c->khz / 1000), (long)(c->khz % 1000 / 100), c->pci);
+				}
+				break;
+			}
+		}
+	}
+}
+
 int scan_run(const int32_t (*ranges)[2], int nranges, int step, int shifts, struct cell *out, int max)
 {
 	const int64_t t = esp_timer_get_time();
@@ -656,6 +682,7 @@ int scan_run(const int32_t (*ranges)[2], int nranges, int step, int shifts, stru
 			if (points % 100 == 99) P("scan: %ld.%ld MHz, %d cells\n", (long)(khz / 1000), (long)(khz % 1000 / 100), n);
 		}
 	}
+	if (!stopped) again(out, n, shifts);
 	light_done(n);
 	qsort(out, (size_t)n, sizeof(*out), by_khz);
 	P("scan: %d points (%d not tunable), %d cells, %.0f s\n", points, unreachable, n,
