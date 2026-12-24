@@ -102,7 +102,8 @@ static void maybe_keep(struct maybe *list, const struct pss_cand *c, uint64_t t_
 	int low = 0;
 	for (int i = 0; i < maybes; i++) {
 		/* The same root at the same moment of the half frame: one peak. */
-		const int64_t d = (int64_t)(t_pss - list[i].t_pss) % (int64_t)(5U * cyc_ms);
+		int64_t d = (int64_t)(t_pss - list[i].t_pss) % (int64_t)(5U * cyc_ms);
+		if (d < 0) d += (int64_t)(5U * cyc_ms);
 		const bool same = list[i].pss.metric > 0 && list[i].pss.nid2 == c->nid2 &&
 				  (d < 2400 || d > (int64_t)(5U * cyc_ms) - 2400);
 		if (same) {
@@ -236,7 +237,7 @@ static int follow(const struct maybe *q, struct cell *found, int n, int max)
 		if (c.metric <= 0) continue;
 		if (first == 0) first = t_pss, halves = 0;
 		metric += c.metric;
-		if (c.metric > at.metric * 0.7f) at.cfo_hz = c.cfo_hz;
+		if (c.metric > at.metric) at.cfo_hz = c.cfo_hz, at.metric = c.metric;
 		float e = 0;
 		for (int i = 0; i < 2 * CS_PSS_LEN; i++) e += g_x0[2 * c.pos + i] * g_x0[2 * c.pos + i];
 		power += c.metric * e / CS_PSS_LEN;
@@ -248,10 +249,10 @@ static int follow(const struct maybe *q, struct cell *found, int n, int max)
 	sum.v[s[0].nid1][s[0].sf / 5] = 0;
 	sss_sum_best(&sum, &s[1]);
 	const float mean = fminf(metric / (float)sum.n, 0.999f), third = s[1].second;
+	const bool pair = s[1].metric >= CS_SUM_MIN && s[1].metric >= CS_SUM_PAIR * third;
 	for (int i = 0; i < 2; i++) {
 		const int pci = 3 * s[i].nid1 + q->pss.nid2;
-		const bool ok = s[i].metric >= CS_SUM_MIN &&
-				((i == 0 && s[0].metric >= CS_SUM_RATIO * s[0].second) || s[i].metric >= CS_SUM_PAIR * third);
+		const bool ok = pair || (i == 0 && s[0].metric >= CS_SUM_MIN && s[0].metric >= CS_SUM_RATIO * s[0].second);
 		if (scan_diag && (ok || i == 0))
 			P("diag   nid2 %d followed (pss %.3f, %+.0f Hz): %d bursts, pss %.3f sss %.3f (next %.3f, %.3f) PCI %d: %s\n",
 			  q->pss.nid2, q->pss.metric, q->pss.cfo_hz, sum.n, mean, s[i].metric, s[0].second, third, pci,
@@ -285,9 +286,12 @@ static void measure(struct cell *c)
 		sss_offset_add(g_x0, m, &at, c->pci / 3, (c->sf ? 1 : 0) ^ (int)(halves & 1) ? 5 : 0, turn);
 	}
 	if (weight <= 0) return;
-	const float hz = sss_offset_hz(turn);
+	/* The turn tells the offset modulo 14 kHz: the one nearest the PSS's. */
+	const float period = CS_FS / 71.354f, near = sss_offset_hz(turn);
+	const float hz = near + period * roundf((c->cfo_hz - near) / period);
 	if (scan_diag) P("diag   PCI %d measured: %+.0f Hz (one burst: %+.0f), %+.1f us\n", c->pci, hz, c->cfo_hz, late / weight);
-	if (fabsf(hz - c->cfo_hz) < 3000.0f) c->cfo_hz = hz;
+	/* Two sectors on one PSS turn it by their carriers' phase: no more than the PSS's own error is believed. */
+	if (fabsf(hz - c->cfo_hz) < 2000.0f) c->cfo_hz = hz;
 	c->t_pss = (uint64_t)((int64_t)c->t_pss + llroundf(late / weight * raw_per_cs * cyc_per_raw));
 }
 
@@ -376,7 +380,7 @@ static int read_mib(struct cell *c, uint64_t *frame_start, struct esp_sdr_rx_bur
 		}
 		if (mrc != 1 && scan_combine && (attempt == 3 || attempt == 7)) { /* the tries added up: this frame's SFN */
 			float quality = 0;
-			mrc = esp_sdr_mib_sum_decode(&mib, &quality);
+			mrc = esp_sdr_mib_sum_decode(frame, &mib, &quality);
 			if (mrc == 1) *precise = false;
 			if (scan_diag) P("diag   MIB from %d tries added up: %d (quality %.2f)\n", attempt + 1, mrc, quality);
 		}

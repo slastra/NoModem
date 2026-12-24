@@ -364,17 +364,19 @@ void esp_sdr_si_combine(bool on)
 	si_soft.K = 0;
 }
 
-/* The noise is about the same in every copy, so a copy counts by its channel's power. */
-static void si_soft_add(int16_t *wb, int Ncb, int K, float power)
+/* The noise is about the same in every copy, so a copy counts by its channel's power: both to the scale of the
+ * stronger one. Returns the power of that scale. */
+static float si_soft_add(int16_t *wb, int Ncb, int K, float power)
 {
-	if (si_soft.K != K) return;
-	const float ratio = power > 0 && si_soft.power > 0 ? si_soft.power / power : 1.0f;
-	const int gain = (int)(256.0f * fminf(ratio, 16.0f) + 0.5f);
+	if (si_soft.K != K) return power;
+	const bool known = power > 0 && si_soft.power > 0;
+	const float top = known ? fmaxf(power, si_soft.power) : 1.0f;
+	const int a = known ? (int)(256.0f * power / top + 0.5f) : 256, b = known ? (int)(256.0f * si_soft.power / top + 0.5f) : 256;
 	for (int i = 0; i < Ncb; i++) {
-		const int now = wb[i] == 10000 ? 0 : wb[i], sum = now + si_soft.bits[i] * gain / 256;
-
+		const int now = wb[i] == 10000 ? 0 : wb[i], sum = (now * a + si_soft.bits[i] * b) / 256;
 		if (wb[i] != 10000 || si_soft.bits[i]) wb[i] = (int16_t)(sum > 2000 ? 2000 : sum < -2000 ? -2000 : sum);
 	}
+	return known ? top : power;
 }
 
 static void si_soft_keep(const int16_t *wb, int Ncb, int K, float power)
@@ -546,8 +548,7 @@ static int pdsch_decode(const uint32_t* words, int n, int start, int subframe, i
 demap_done:;
 	pusch_arena_rewind(mk);   /* free dft/td/ref/sbuf/invh; wb persists */
 	if (control && control->combine) { /* kept now, as wb is reused; a block that decodes clears it */
-		si_soft_add(wb, Ncb, K, power);
-		si_soft_keep(wb, Ncb, K, power);
+		si_soft_keep(wb, Ncb, K, si_soft_add(wb, Ncb, K, power));
 	}
 	/* finalize dematch -> decoder input */
 	int16_t* demi = pusch_arena_alloc(sizeof(int16_t) * (outlen + 16));
@@ -2379,48 +2380,52 @@ static float mib_quality(const float llr[120], const uint8_t bits[40])
 	return good / all;
 }
 
-DL_COLD int esp_sdr_mib_sum_decode(struct esp_sdr_mib *mib, float *quality)
+DL_COLD int esp_sdr_mib_sum_decode(int frame, struct esp_sdr_mib *mib, float *quality)
 {
 	static const unsigned mask[3] = {0x0000u, 0xFFFFu, 0x5555u};
 	static const int ports[3] = {1, 2, 4}, bw[8] = {6, 15, 25, 50, 75, 100, -1, -1};
-	uint8_t flip[16][120], bits[40];
+	uint8_t flip[16][120], carry[4][120], bits[40];
 	float llr[120], best = 0;
 	memset(mib, 0, sizeof(*mib));
 	if (mib_sum.n < 2) return 0;
 	pusch_arena_reset();
 	uint64_t *tb = pusch_arena_alloc(sizeof(uint64_t) * 3 * 40);
 	if (!tb) return -13;
-	for (unsigned v = 0; v < 16; v++) {
-		for (int i = 0; i < 24; i++) bits[i] = v << 10 >> (23 - i) & 1U;
+	for (unsigned v = 0; v < 20; v++) {
+		/* 16..19: a carry out of the lower 4 bits flips 1 to 4 of the upper ones. */
+		const unsigned word = v < 16 ? v : ((2U << (v - 16)) - 1U) << 4;
+		for (int i = 0; i < 24; i++) bits[i] = word << 10 >> (23 - i) & 1U;
 		const unsigned crc = dl_crc16(bits, 24);
 		for (int i = 0; i < 16; i++) bits[24 + i] = crc >> (15 - i) & 1U;
-		mib_code(bits, flip[v]);
+		mib_code(bits, v < 16 ? flip[v] : carry[v - 16]);
 	}
-	for (int h = 0; h < 2 * 4 * 16; h++) {
-		const int fstd = h >> 6, seg0 = h >> 4 & 3, x = h & 15;
-		int used = 0;
+	int span = 0;
+	for (int k = 0; k < mib_sum.n; k++) span = MAX(span, mib_sum.frame[k] - mib_sum.frame[0]);
+	for (int h = 0; h < 2 * 4 * 16 * 4; h++) {
+		const int over = h >> 7, fstd = h >> 6 & 1, seg0 = h >> 4 & 3, x = h & 15;
+		if (over && x + (seg0 + span) / 4 < 16) continue; /* no carry to guess */
 		memset(llr, 0, sizeof(llr));
 		for (int k = 0; k < mib_sum.n; k++) {
 			const int t = seg0 + mib_sum.frame[k] - mib_sum.frame[0], y = x + t / 4;
-			if (y > 15) continue; /* the change reaches the bits left open */
 			const float *in = mib_sum.llr[k][fstd][t & 3];
-			const uint8_t *f = flip[x ^ y];
-			for (int i = 0; i < 120; i++) llr[i] += f[i] ? -in[i] : in[i];
-			used++;
+			const uint8_t *f = flip[x ^ (y & 15)], *c = carry[over];
+			for (int i = 0; i < 120; i++) llr[i] += (y > 15 ? f[i] ^ c[i] : f[i]) ? -in[i] : in[i];
 		}
-		if (used < 2) continue;
 		(void)tb_viterbi(llr, 40, bits, tb, false, NULL);
 		unsigned v = 0, rx = 0;
 		const unsigned crc = dl_crc16(bits, 24);
 		for (int i = 0; i < 24; i++) v = v << 1 | bits[i];
 		for (int i = 0; i < 16; i++) rx = rx << 1 | bits[24 + i];
 		if (v == 0 || (int)(v >> 10 & 15U) != x || bw[v >> 21 & 7U] < 0) continue;
+		/* The carry guessed must be the one this word makes, or a few late tries alone give a wrong SFN. */
+		const unsigned upper = v >> 14 & 15U, flipped = (upper ^ (upper + 1U)) & 15U;
+		if (x + (seg0 + span) / 4 > 15 && flipped != (((2U << over) - 1U) & 15U)) continue;
 		for (int q = 0; q < 3; q++) {
 			if ((crc ^ mask[q]) != rx || (ports[q] == 4) != (fstd == 1)) continue;
 			const float fit = mib_quality(llr, bits);
 			if (fit <= best) continue;
 			best = fit;
-			const int t = seg0 + mib_sum.frame[mib_sum.n - 1] - mib_sum.frame[0];
+			const int t = seg0 + frame - mib_sum.frame[0];
 			mib->nprb = bw[v >> 21 & 7U];
 			mib->phich_ext = (int)(v >> 20 & 1U);
 			mib->phich_res = (int)(v >> 18 & 3U);

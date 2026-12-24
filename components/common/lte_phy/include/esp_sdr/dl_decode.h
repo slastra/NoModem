@@ -131,11 +131,11 @@ int esp_sdr_rar_parse_with_backoff(const uint8_t *pdu, size_t len, struct esp_sd
 struct esp_sdr_mib { int ok, nprb, phich_ext, phich_res, sfn, ports; float quality; };
 int esp_sdr_mib_decode(const uint32_t* words, int n, int start, struct esp_sdr_mib* mib);
 /* Any-cell builds: a MIB no single frame gives, from up to 8 failed tries. reset; before each try next(its frame,
- * counted from any of them): the first decode after it is kept when it fails; then sum_decode: 1 and the MIB as of the
- * last frame kept, or 0. quality: 0..1, the sum's agreement with the code word found. */
+ * counted from any of them): the first decode after it is kept when it fails; then sum_decode: 1 and the MIB as of
+ * `frame`, or 0. quality: 0..1, the sum's agreement with the code word found. */
 void esp_sdr_mib_sum_reset(void);
 void esp_sdr_mib_sum_next(int frame);
-int esp_sdr_mib_sum_decode(struct esp_sdr_mib *mib, float *quality);
+int esp_sdr_mib_sum_decode(int frame, struct esp_sdr_mib *mib, float *quality);
 struct esp_sdr_sib1_cell {
 	int mcc, mnc, mnc_digits, nplmn, barred;
 	unsigned si_period_frames, si_window_ms, si_value_tag, band;

@@ -66,9 +66,9 @@ int main(int argc, char **argv)
 			}
 			for (int w = 0; w < 2; w++) any[w] += hit[w];
 			float quality = 0;
-			const int ok = esp_sdr_mib_sum_decode(&m, &quality);
+			const int ok = esp_sdr_mib_sum_decode(frame, &m, &quality);
 			/* The sum only holds failed tries: with none failed there is nothing to do; its last frame may be earlier. */
-			const bool good = ok && m.nprb == 50 && m.ports == 2 && (hit[1] || m.sfn == sfn);
+			const bool good = ok && m.nprb == 50 && m.ports == 2 && m.sfn == sfn;
 			sum += good || hit[1];
 			bad += ok && !good;
 			if (good) qmin = fminf(qmin, quality);
@@ -93,7 +93,7 @@ int main(int argc, char **argv)
 					if (esp_sdr_mib_decode(words, RX_WORDS, at, &m) == 1) fake1++, luck = fmaxf(luck, m.quality);
 			}
 			float quality = 0;
-			if (esp_sdr_mib_sum_decode(&m, &quality) == 1) fake++, top = fmaxf(top, quality);
+			if (esp_sdr_mib_sum_decode(14, &m, &quality) == 1) fake++, top = fmaxf(top, quality);
 		}
 		printf("noise: of %d cells, %d MIBs from single frames (100 starts each; highest quality %.2f), %d from the sum (highest quality %.2f)\n", 5 * trials, fake1, luck, fake, top);
 	}
