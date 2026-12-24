@@ -209,7 +209,7 @@ int lte20_rx_capture_n(struct lte20_cell *cell, uint32_t sf_abs, unsigned sample
 
 	if (n >= 500) {
 		cell->rate_q16 += (int32_t)(((err_cycles << 16) / n) / 2);
-		cell->rate_q16 = CLAMP(cell->rate_q16, -8 * 65536, 8 * 65536);
+		cell->rate_q16 = CLAMP(cell->rate_q16, -26 * 65536, 26 * 65536); /* cycles a ms: 100 ppm is 24 */
 	}
 	if (n > 0) {
 		cell->ref_cycle = (uint64_t)((int64_t)expected + err_cycles);
