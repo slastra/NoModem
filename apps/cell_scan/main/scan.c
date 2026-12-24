@@ -96,6 +96,8 @@ struct maybe {
 };
 enum { maybes = 3 };
 bool scan_follow = true;
+int scan_looks = 3;
+static int g_looks = 1;	/* of the point tuned to */
 
 static void maybe_keep(struct maybe *list, const struct pss_cand *c, uint64_t t_pss)
 {
@@ -182,10 +184,10 @@ static int pss_round(int shifts, struct cell *found, int max)
 	const uint64_t t_ref = sdr_cycles64();
 	int n = 0, fails = 0;
 	struct maybe open[maybes] = {0};
-	for (int k = 0; k < bursts; k++) {
+	for (int k = 0; k < bursts * g_looks; k++) {
 		struct esp_sdr_rx_burst b;
 		uint64_t t0;
-		const int rc = scan_capture(ESP_SDR_RATE_16MSPS, t_ref + (uint64_t)k * 17U * cyc_ms / 20U, 5, 0, &b, &t0);
+		const int rc = scan_capture(ESP_SDR_RATE_16MSPS, t_ref + (uint64_t)(k % bursts) * 17U * cyc_ms / 20U, 5, 0, &b, &t0);
 		if (rc != 0) {
 			if (scan_diag) P("diag capture failed %d\n", rc);
 			if (++fails > 3) return -EIO;
@@ -659,7 +661,10 @@ int scan_run(const int32_t (*ranges)[2], int nranges, int step, int shifts, stru
 				continue;
 			}
 			struct cell found[6];
+			/* Blocks of 5 MHz put nearly every US carrier on a multiple of 2.5 MHz: more looks there. */
+			g_looks = khz % 2500 == 0 ? scan_looks : 1;
 			const int k = pss_round(shifts, found, 6);
+			g_looks = 1;
 			if (k < 0) uncaptured++; /* the radio gave no burst: this point was not searched */
 			for (int i = 0; i < k && n < max; i++) {
 				/* A cell far off the LO shows at two raster points: the one nearer its offset 0 stays. */

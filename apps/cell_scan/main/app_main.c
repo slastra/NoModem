@@ -169,6 +169,10 @@ static bool run(char **w, int n)
 	}
 	else if (!strcmp(w[0], "gain") && n == 2) P("gain %s: %d\n", w[1], esp_sdr_rx_set_gain(atoi(w[1])));
 	else if (!strcmp(w[0], "lpf") && n == 2) P("lpf %s: %d\n", w[1], esp_sdr_rx_set_lpf(atoi(w[1])));
+	else if (!strcmp(w[0], "looks") && n == 2) {
+		scan_looks = atoi(w[1]) < 1 ? 1 : atoi(w[1]) > 6 ? 6 : atoi(w[1]);
+		P("looks: %d\n", scan_looks);
+	}
 	else if (!strcmp(w[0], "follow") && n == 2) {
 		scan_follow = atoi(w[1]) != 0;
 		P("follow: %d\n", scan_follow);

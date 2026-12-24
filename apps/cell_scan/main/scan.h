@@ -67,6 +67,8 @@ int scan_band(int32_t khz);
 extern bool scan_combine;
 /* Look again, over several half frames, at PSS peaks whose cell one burst does not tell. */
 extern bool scan_follow;
+/* Independent PSS looks at the raster points where carriers usually are. */
+extern int scan_looks;
 
 /* Receive gain index and analog low-pass code. The 16 MS/s captures fold in what is 16, 32 and 48 MHz away, noise
  * too, so the filter is narrow: with gain 40 and the widest filter (0), one weak cell measured 5 dB lower SNR. */
