@@ -160,6 +160,9 @@ void lte20_rx_track(struct lte20_cell *cell, uint32_t sf_abs, const struct esp_s
 int lte20_rx_block(struct lte20_cell *cell, uint32_t sf_abs, uint16_t rnti, uint8_t *out, size_t cap,
 		   struct lte20_control *control);
 
+/* Before reading one cell's SIB1: forget the copies kept, and add up those that fail from now on (or not). */
+void lte20_si_combine(bool on);
+
 /* ==== The send side (lte20_ul.c): the 100 PRB uplink on the 10 MHz renderer. ==== */
 
 /* ---- Frequency ------------------------------------------------------------------------------ */

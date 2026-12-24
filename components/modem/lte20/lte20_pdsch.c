@@ -114,6 +114,8 @@ static __attribute__((noinline)) void qam_put(struct dematch *d, cf z, float g, 
  * are weighted by their SNR. Freed on success, on a new block in that process, and 40 ms after the failure. */
 #define HARQ_MAX_BYTES 4096 /* up to 1344-bit blocks; the heap keeps 20 KB free with it */
 #define HARQ_KEEP_SF 40U
+#define SI_KEEP_SF 400U /* SIB1 stays the same block; its copies come 20 ms apart */
+#define SI_RNTI 0xffffU
 
 static struct {
 	int8_t *soft;   /* the weighted mean of the copies so far */
@@ -123,6 +125,7 @@ static struct {
 	uint8_t harq, ndi;
 } held;
 uint32_t l20_now;
+static bool si_combine; /* only for a caller that reads SIB1 alone: another SI message would look the same */
 
 static void harq_free(void)
 {
@@ -133,20 +136,26 @@ static void harq_free(void)
 void l20_harq_age(uint32_t now)
 {
 	l20_now = now;
-	if (held.soft != NULL && now - held.at > HARQ_KEEP_SF) harq_free();
+	if (held.soft != NULL && now - held.at > (held.rnti == SI_RNTI ? SI_KEEP_SF : HARQ_KEEP_SF)) harq_free();
+}
+
+void lte20_si_combine(bool on)
+{
+	harq_free();
+	si_combine = on;
 }
 
 static bool harq_rnti(uint16_t rnti)
 {
-	return rnti >= 0x3dU && rnti <= 0xfff3U;
+	return (rnti >= 0x3dU && rnti <= 0xfff3U) || (si_combine && rnti == SI_RNTI);
 }
 
 /* Is the held block an earlier copy of this one? A new block in its process ends it. */
 static bool harq_match(const struct lte20_dl_grant *g, int ncb)
 {
 	l20_harq_age(l20_now);
-	if (held.soft == NULL || held.rnti != g->rnti || held.harq != g->harq) return false;
-	if (held.ndi != g->ndi || held.tbs != g->tbs || held.ncb != (uint16_t)ncb) {
+	if (held.soft == NULL || held.rnti != g->rnti || (g->rnti != SI_RNTI && held.harq != g->harq)) return false;
+	if ((g->rnti != SI_RNTI && held.ndi != g->ndi) || held.tbs != g->tbs || held.ncb != (uint16_t)ncb) {
 		harq_free();
 		return false;
 	}
@@ -166,7 +175,7 @@ static float harq_mix(int16_t *wb, int ncb, float w)
 /* After the turbo decoder: keep a failed C-RNTI block's soft bits (weight w), drop them once it decoded. */
 static void harq_after(const struct lte20_dl_grant *g, const int16_t *wb, int ncb, bool ok, float w)
 {
-	const bool same = held.soft != NULL && held.rnti == g->rnti && held.harq == g->harq;
+	const bool same = held.soft != NULL && held.rnti == g->rnti && (g->rnti == SI_RNTI || held.harq == g->harq);
 
 	if (ok) {
 		if (same) harq_free();

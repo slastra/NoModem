@@ -43,12 +43,12 @@ static void calibrate(void)
 	int32_t ppb, stored;
 	int which;
 	if (scan_xtal_measure(g_cells, g_n, &ppb, &which) != 0) return;
-	if (labs(ppb) > SCAN_XTAL_MAX_PPB) {
-		P("crystal: %ld ppb is beyond +-%d ppm: not used (check the board, or scan with `ppb` set near it)\n",
+	const bool have = board_xtal_load(&stored) == 0;
+	if (labs(ppb - (have ? stored : 0)) > SCAN_XTAL_MAX_PPB) {
+		P("crystal: %ld ppb is more than %d ppm from the value before: not used (check the board, or scan with `ppb` set near it)\n",
 		  (long)ppb, SCAN_XTAL_MAX_PPB / 1000);
 		return;
 	}
-	const bool have = board_xtal_load(&stored) == 0;
 	const bool store = !have || labs(stored - ppb) > tolerance_ppb;
 	P("crystal: %ld ppb (cell at %ld.%ld MHz, PCI %d)", (long)ppb, (long)(g_cells[which].khz / 1000),
 	  (long)(g_cells[which].khz % 1000 / 100), g_cells[which].pci);
@@ -169,6 +169,10 @@ static bool run(char **w, int n)
 	}
 	else if (!strcmp(w[0], "gain") && n == 2) P("gain %s: %d\n", w[1], esp_sdr_rx_set_gain(atoi(w[1])));
 	else if (!strcmp(w[0], "lpf") && n == 2) P("lpf %s: %d\n", w[1], esp_sdr_rx_set_lpf(atoi(w[1])));
+	else if (!strcmp(w[0], "combine") && n == 2) {
+		scan_combine = atoi(w[1]) != 0;
+		P("combine: %d\n", scan_combine);
+	}
 	else if (!strcmp(w[0], "ppb") && n == 2) P("ppb %s: %d\n", w[1], esp_sdr_set_freq_corr_ppb(atoi(w[1])));
 	else if (!strcmp(w[0], "heap"))
 		P("heap int_free=%u int_min=%u int_largest=%u psram_free=%u stack_unused=%u\n",

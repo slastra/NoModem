@@ -193,7 +193,8 @@ static uint64_t next_sf(uint64_t frame_start, unsigned period, unsigned phase)
 	const uint64_t earliest = sdr_cycles64() + 2U * cyc_ms;
 	uint64_t k = earliest > frame_start ? (earliest - frame_start + cyc_ms - 1) / cyc_ms : 0;
 	k += (period + phase - k % period) % period;
-	return frame_start + k * cyc_ms;
+	/* This board's cycles in k ms: 59 ppm over 160 ms is 9 us, 150 samples. */
+	return frame_start + (uint64_t)((int64_t)(k * cyc_ms) * (1000000000 + (int64_t)esp_sdr_get_freq_corr_ppb()) / 1000000000);
 }
 
 /* Subframe 0 of the cell: the MIB, and the offset left (*cfo) when the CRS sync is sure of it (*precise: 50 PRB of
@@ -254,10 +255,14 @@ static int read_mib(struct cell *c, uint64_t *frame_start, struct esp_sdr_rx_bur
 
 #if CONFIG_LTE_PHY_ANY_CELL /* else (apps/mhz20) up to the MIB: the 10 MHz SIB1 decoder is built for one cell */
 /* SIB1: subframe 5 of even frames. */
+enum { sib1_tries = 12 };
+bool scan_combine = true;
+
 static void read_sib1(struct cell *c, uint64_t frame_start, struct esp_sdr_rx_burst *b)
 {
 	const unsigned phase = (unsigned)(c->sfn % 2) * 10U + 5U;
-	for (int attempt = 0; attempt < 8 && !c->sib1; attempt++) {
+	esp_sdr_si_combine(scan_combine);
+	for (int attempt = 0; attempt < sib1_tries && !c->sib1; attempt++) {
 		int start;
 		if (capture_sf(next_sf(frame_start, 20, phase), b, &start, NULL) != 0) continue;
 		const int start_cp = start;
@@ -295,7 +300,8 @@ static void read_sib1_20(struct cell *c, uint64_t frame_start, float cfo)
 		.ref_cycle = frame_start, .sfn0 = (uint16_t)c->sfn, .cfo_hz = cfo, .synced = true,
 		.rate_q16 = (int32_t)(((int64_t)esp_sdr_get_freq_corr_ppb() * (int64_t)LTE20_SF_CYCLES * 65536) / 1000000000),
 	};
-	for (int attempt = 0; attempt < 8 && !c->sib1; attempt++) {
+	lte20_si_combine(scan_combine);
+	for (int attempt = 0; attempt < sib1_tries && !c->sib1; attempt++) {
 		const uint32_t sf = lte20_rx_next(&cell, 20, (unsigned)(c->sfn % 2) * 10U + 5U, 2000);
 		struct lte20_control control = {0};
 		uint8_t payload[256];

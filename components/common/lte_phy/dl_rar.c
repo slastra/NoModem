@@ -288,6 +288,7 @@ struct dl_control_crs {
 	srsran_tdec_t *decoder;
 	struct pusch_workspace turbo_workspace;
 	int first_cached_symbol;
+	bool combine; /* add the earlier failed copies of this block (si_soft) */
 };
 
 static cplxf crs_interp(const cplxf *h, int off, int k);
@@ -345,6 +346,40 @@ static int pdsch_turbo(srsran_tdec_t *decoder, int16_t *llr, int K, uint8_t *out
 		}
 	}
 	return 0;
+}
+
+/* The summed soft bits (circular buffer) of the SI copies that failed so far: K bits' block, 0 when empty. */
+#define SI_SOFT_MAX 6528 /* K up to about 2100: SIB1 is far smaller */
+static struct {
+	int16_t *bits;
+	int K;
+	bool on;
+} si_soft;
+
+void esp_sdr_si_combine(bool on)
+{
+	si_soft.on = on;
+	si_soft.K = 0;
+}
+
+static void si_soft_add(int16_t *wb, int Ncb, int K)
+{
+	if (si_soft.K != K) return;
+	for (int i = 0; i < Ncb; i++) {
+		const int now = wb[i] == 10000 ? 0 : wb[i], sum = now + si_soft.bits[i];
+
+		if (wb[i] != 10000 || si_soft.bits[i]) wb[i] = (int16_t)(sum > 2000 ? 2000 : sum < -2000 ? -2000 : sum);
+	}
+}
+
+static void si_soft_keep(const int16_t *wb, int Ncb, int K)
+{
+	si_soft.K = 0;
+	if (Ncb > SI_SOFT_MAX) return;
+	if (!si_soft.bits) si_soft.bits = malloc(SI_SOFT_MAX * sizeof(*si_soft.bits));
+	if (!si_soft.bits) return;
+	for (int i = 0; i < Ncb; i++) si_soft.bits[i] = wb[i] == 10000 ? 0 : wb[i];
+	si_soft.K = K;
 }
 
 static int pdsch_decode(const uint32_t* words, int n, int start, int subframe, int rb_start,
@@ -489,6 +524,10 @@ static int pdsch_decode(const uint32_t* words, int n, int start, int subframe, i
 	}
 demap_done:;
 	pusch_arena_rewind(mk);   /* free dft/td/ref/sbuf/invh; wb persists */
+	if (control && control->combine) { /* kept now, as wb is reused; a block that decodes clears it */
+		si_soft_add(wb, Ncb, K);
+		si_soft_keep(wb, Ncb, K);
+	}
 	/* finalize dematch -> decoder input */
 	int16_t* demi = pusch_arena_alloc(sizeof(int16_t) * (outlen + 16));
 	if (!demi) return -14;
@@ -2206,8 +2245,10 @@ DL_COLD int esp_sdr_si_from_capture(const uint32_t *words, int n, int start, int
 	uint32_t cinit = (uint32_t)rnti * 16384U + (uint32_t)sf * 512U + (uint32_t)PCI;
 	int bits = pdsch_qpsk_bits(sf, cfi, grant.rb_start, grant.nprb);
 	int crc = 0;
+	control.combine = si_soft.on;
 	ret = pdsch_decode(words, n, start, sf, grant.rb_start, grant.nprb, grant.rv,
 			   cfi, cinit, grant.K, bits, out, &crc, &control);
+	if (ret >= 0 && crc) si_soft.K = 0;
 	return ret < 0 ? ret : crc ? grant.K / 8 - ESP_SDR_RAR_CRC_BYTES : 0;
 }
 

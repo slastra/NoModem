@@ -36,7 +36,10 @@ struct cell {
 };
 
 #define SCAN_CELLS_MAX 32
-#define SCAN_XTAL_MAX_PPB 25000 /* boards are about 10 ppm off; beyond 25 the raster point may be the wrong one */
+#define SCAN_XTAL_MAX_PPB 25000 /* boards are about 10 ppm off; beyond 25 the raster point may be the wrong
+				 * one: then every cell shows 100 kHz off, and the error seems to change with
+				 * the frequency. Set the real value with `xtal set`; from there this is the most
+				 * a scan may move it. */
 /* Scan [lo, hi] kHz ranges in steps of step kHz (100: the whole raster); the cells (by frequency) into out, their count. The PSS search
  * spans +-shifts x 4.9 kHz (CS_SHIFTS_WIDE: an unknown crystal) and narrows once a MIB gives the crystal. */
 int scan_run(const int32_t (*ranges)[2], int nranges, int step, int shifts, struct cell *out, int max);
@@ -59,6 +62,9 @@ int scan_capture(enum esp_sdr_rate rate, uint64_t at, uint32_t period_ms, int32_
 void nr_scan(int band, int32_t khz, bool xtal_known);
 /* The band of a downlink frequency (the common one when bands overlap), 0 if none. */
 int scan_band(int32_t khz);
+
+/* Add up the soft bits of the SIB1 copies that fail (four redundancy versions in 80 ms, the same block again after). */
+extern bool scan_combine;
 
 /* Receive gain index and analog low-pass code. The 16 MS/s captures fold in what is 16, 32 and 48 MHz away, noise
  * too, so the filter is narrow: with gain 40 and the widest filter (0), one weak cell measured 5 dB lower SNR. */

@@ -45,8 +45,8 @@ int esp_sdr_set_freq(uint32_t mhz);
 /** @return Current LO frequency in MHz. */
 uint32_t esp_sdr_get_freq(void);
 
-/** Largest crystal correction esp_sdr_set_freq_corr_ppb() takes, 50 ppm. */
-#define ESP_SDR_FREQ_CORR_MAX_PPB 50000
+/** Largest crystal correction esp_sdr_set_freq_corr_ppb() takes, 100 ppm (a cheap board measured 59). */
+#define ESP_SDR_FREQ_CORR_MAX_PPB 100000
 
 /** Correct every tuning for the crystal error (ppb, positive when the LO runs high) and retune; non-zero forces
  * direct PLL tuning. 0 (also before esp_sdr_init()), -EINVAL beyond the max, -ERANGE as esp_sdr_set_freq(). */

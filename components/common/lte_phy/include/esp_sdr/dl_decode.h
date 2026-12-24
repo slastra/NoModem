@@ -148,6 +148,8 @@ bool esp_sdr_prach_format0_opportunity(unsigned index, unsigned sfn, unsigned su
 /* Read a CRC-checked localized format 1A SI-RNTI transmission. */
 int esp_sdr_si_from_capture(const uint32_t *words, int n, int start, int sf,
 			   uint8_t *out, size_t capacity);
+/* Before reading one cell's SIB1: forget the copies kept, and add up those that fail from now on (or not). */
+void esp_sdr_si_combine(bool on);
 void esp_sdr_dl_set_pci(int pci);
 int esp_sdr_dl_get_pci(void);	/* -1: not known */
 /* The number of the cell on this carrier (any capture of a subframe with its CRS in both slots), set for the decoders: 0,
