@@ -102,6 +102,30 @@ int main(int argc, char **argv)
 			printf("\n");
 		}
 	}
+	printf("offset, rms error in Hz: one PSS, one PSS + SSS, 6 of them added up\n");
+	for (int snr = 3; snr >= -9; snr -= 3) {
+		double e[3] = {0};
+		const int cases = trials < 40 ? 40 : trials;
+		for (int t = 0; t < cases; t++) {
+			const int pci = (int)((seed = seed * 1664525U + 1013904223U) >> 8) % 504;
+			const float cfo = 900.0f * cs_gauss(&seed), noise = 150.0f / sqrtf(2.0f);
+			float one[2] = {0}, all[2] = {0};
+			for (int b = 0; b < 6; b++) {
+				cs_synth_words(w, follow, 2400 + (int)(seed >> 28), pci, (b & 1) ? 5 : 0, cfo, 150.0f * powf(10.0f, (float)snr / 20.0f), noise, &seed);
+				const int n = cs_decimate(w, follow, 0, x0);
+				struct pss_cand c = {.nid2 = pci % 3, .pos = 150};
+				pss_refine(x0, n, &c);
+				if (b == 0) {
+					sss_offset_add(x0, n, &c, pci / 3, 0, one);
+					e[0] += (c.cfo_hz - cfo) * (c.cfo_hz - cfo);
+					e[1] += pow(sss_offset_hz(one) - cfo, 2);
+				}
+				sss_offset_add(x0, n, &c, pci / 3, (b & 1) ? 5 : 0, all);
+			}
+			e[2] += pow(sss_offset_hz(all) - cfo, 2);
+		}
+		printf("SNR %+d: %.0f  %.0f  %.0f\n", snr, sqrt(e[0] / cases), sqrt(e[1] / cases), sqrt(e[2] / cases));
+	}
 	/* Noise: how far apart are best and second? */
 	float worst[3] = {0}, top[3] = {0};
 	for (int t = 0; t < trials * 4; t++) {

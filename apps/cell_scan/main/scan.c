@@ -154,7 +154,7 @@ static int burst_cells(const struct esp_sdr_rx_burst *b, uint64_t t0, int shifts
 			  id.pss.metric, id.pss.cfo_hz, id.sss.metric, id.sss.second, id.pci, id.sss.sf, id.sss.layout,
 			  id.half, !sure ? "rejected" : fabsf(id.pss.cfo_hz) > raster_half_hz ? "other raster point" :
 			  sure == 2 ? "cell" : "weak (needs a MIB)");
-		if (scan_follow && sure != 2 && fabsf(id.pss.cfo_hz) <= raster_half_hz)
+		if (scan_follow && fabsf(id.pss.cfo_hz) <= raster_half_hz)
 			maybe_keep(open, &id.pss, t0 + (uint64_t)((id.half ? CS_DEC / 2 : 0) + raw_per_cs * id.pss.pos + raw_per_cs - 1) * cyc_per_raw);
 		if (!sure || fabsf(id.pss.cfo_hz) > raster_half_hz) continue;
 		const float *x = id.half ? g_x1 : g_x0;
@@ -198,32 +198,40 @@ static int pss_round(int shifts, struct cell *found, int max)
 	return n;
 }
 
-/* One PSS peak again in the next CS_SUM_N half frames, short bursts around it: the SSS added up names the cell when
- * no single burst does. It still needs its MIB (weak). */
+/* A PSS seen at *t_pss, in the next half frames: a 350 us burst at 1 MS/s into g_x0, the PSS 150 us in and the SSS 71 us
+ * before it. *t_pss moves on to it, *halves counts the half frames; *at: where it falls (pos). The samples, 0: none. */
+static int next_half(uint64_t *t_pss, int64_t *halves, struct pss_cand *at)
+{
+	enum { count = 5600, lead = 2400 };
+	const uint64_t half = (uint64_t)((int64_t)(5U * cyc_ms) * (1000000000 + (int64_t)esp_sdr_get_freq_corr_ppb()) / 1000000000);
+	const uint64_t now = sdr_cycles64() + cyc_ms + lead * cyc_per_raw;
+	const uint64_t ahead = now > *t_pss ? (now - *t_pss + half - 1) / half : 0;
+	struct esp_sdr_rx_burst b;
+	uint64_t t0;
+	*t_pss += ahead * half;
+	*halves += (int64_t)ahead;
+	const uint64_t start = *t_pss - lead * cyc_per_raw;
+	const int64_t wait_us = (int64_t)(start - sdr_cycles64()) / 240 - 1000;
+	if (wait_us > 0) sdr_sleep_us((uint32_t)wait_us);
+	if (esp_sdr_rx_capture_at(ESP_SDR_RATE_16MSPS, count, &b, start, 3000, &t0) != 0) return 0;
+	const int n = cs_decimate(b.words, (int)b.count, 0, g_x0);
+	at->pos = (int)lroundf(((float)(int64_t)(*t_pss - t0) / cyc_per_raw - (raw_per_cs - 1)) / raw_per_cs);
+	return n;
+}
+
+/* One PSS peak again in the next CS_SUM_N half frames: the SSS added up names the cell when no single burst does, or two
+ * cells that share the PSS (sectors of a tower, in step). They still need their MIBs (weak). */
 static int follow(const struct maybe *q, struct cell *found, int n, int max)
 {
-	enum { count = 5600, lead = 2400 }; /* 350 us, the PSS at 150 us, the SSS 71 us before it */
-	const uint64_t half = (uint64_t)((int64_t)(5U * cyc_ms) * (1000000000 + (int64_t)esp_sdr_get_freq_corr_ppb()) / 1000000000);
 	struct sss_sum sum = {0};
 	struct pss_cand at = q->pss;
 	uint64_t t_pss = q->t_pss, first = 0;
 	float metric = 0, power = 0;
 	int64_t halves = 0;
 	for (int k = 0; k < CS_SUM_N + 2 && sum.n < CS_SUM_N; k++) {
-		const uint64_t now = sdr_cycles64() + cyc_ms + lead * cyc_per_raw;
-		const uint64_t ahead = now > t_pss ? (now - t_pss + half - 1) / half : 0;
-		struct esp_sdr_rx_burst b;
-		uint64_t t0;
-		t_pss += ahead * half;
-		halves += (int64_t)ahead;
-		const uint64_t start = t_pss - lead * cyc_per_raw;
-		const int64_t wait_us = (int64_t)(start - sdr_cycles64()) / 240 - 1000;
-		if (wait_us > 0) sdr_sleep_us((uint32_t)wait_us);
-		if (esp_sdr_rx_capture_at(ESP_SDR_RATE_16MSPS, count, &b, start, 3000, &t0) != 0) continue;
-		const int m = cs_decimate(b.words, (int)b.count, 0, g_x0);
-		struct pss_cand c = q->pss;
-		c.pos = (int)lroundf(((float)(int64_t)(t_pss - t0) / cyc_per_raw - (raw_per_cs - 1)) / raw_per_cs);
-		c.cfo_hz = at.cfo_hz;
+		struct pss_cand c = at;
+		const int m = next_half(&t_pss, &halves, &c);
+		if (m == 0) continue;
 		pss_refine(g_x0, m, &c);
 		if (c.metric <= 0) continue;
 		if (first == 0) first = t_pss, halves = 0;
@@ -234,19 +242,53 @@ static int follow(const struct maybe *q, struct cell *found, int n, int max)
 		power += c.metric * e / CS_PSS_LEN;
 		sss_sum_add(&sum, g_x0, m, &c, (int)(halves & 1));
 	}
-	struct sss_hit s;
-	sss_sum_best(&sum, &s);
-	const int pci = 3 * s.nid1 + q->pss.nid2;
-	const bool ok = sum.n >= 4 && s.metric >= CS_SUM_MIN && s.metric >= CS_SUM_RATIO * s.second;
-	if (scan_diag)
-		P("diag   nid2 %d followed (pss %.3f, %+.0f Hz): %d bursts, pss %.3f sss %.3f (second %.3f) PCI %d: %s\n", q->pss.nid2,
-		  q->pss.metric, q->pss.cfo_hz, sum.n, metric / (float)(sum.n ? sum.n : 1), s.metric, s.second, pci, ok ? "cell" : "nothing");
-	if (!ok) return n;
-	const float m = fminf(metric / (float)sum.n, 0.999f);
-	struct cell c = {.pci = pci, .sf = s.sf, .layout = CS_FDD_NORMAL, .sss = s.metric,
-			 .signal_db = 10.0f * log10f(power / (float)sum.n / 262144.0f + 1e-12f), .snr_db = 10.0f * log10f(m / (1.0f - m)),
-			 .cfo_hz = at.cfo_hz, .t_pss = first, .weak = true};
-	return scan_keep(found, n, max, &c);
+	if (sum.n < 4) return n;
+	struct sss_hit s[2];
+	sss_sum_best(&sum, &s[0]);
+	sum.v[s[0].nid1][s[0].sf / 5] = 0;
+	sss_sum_best(&sum, &s[1]);
+	const float mean = fminf(metric / (float)sum.n, 0.999f), third = s[1].second;
+	for (int i = 0; i < 2; i++) {
+		const int pci = 3 * s[i].nid1 + q->pss.nid2;
+		const bool ok = s[i].metric >= CS_SUM_MIN &&
+				((i == 0 && s[0].metric >= CS_SUM_RATIO * s[0].second) || s[i].metric >= CS_SUM_PAIR * third);
+		if (scan_diag && (ok || i == 0))
+			P("diag   nid2 %d followed (pss %.3f, %+.0f Hz): %d bursts, pss %.3f sss %.3f (next %.3f, %.3f) PCI %d: %s\n",
+			  q->pss.nid2, q->pss.metric, q->pss.cfo_hz, sum.n, mean, s[i].metric, s[0].second, third, pci,
+			  ok ? "cell" : "nothing");
+		if (!ok) continue;
+		struct cell c = {.pci = pci, .sf = s[i].sf, .layout = CS_FDD_NORMAL, .sss = s[i].metric,
+				 .signal_db = 10.0f * log10f(power / (float)sum.n / 262144.0f + 1e-12f),
+				 .snr_db = 10.0f * log10f(mean / (1.0f - mean)), .cfo_hz = at.cfo_hz, .t_pss = first, .weak = true};
+		n = scan_keep(found, n, max, &c);
+	}
+	return n;
+}
+
+/* A known cell's offset and time from 6 half frames: a burst's PSS alone is 300-600 Hz off, and at 1 kHz the MIB's last
+ * symbols have turned 80 degrees against their pilots. */
+static void measure(struct cell *c)
+{
+	const struct pss_cand base = {.metric = 1, .cfo_hz = c->cfo_hz, .nid2 = c->pci % 3};
+	uint64_t t_pss = c->t_pss;
+	int64_t halves = 0;
+	float turn[2] = {0, 0}, late = 0, weight = 0;
+	for (int k = 0; k < 6; k++) {
+		struct pss_cand at = base;
+		const int m = next_half(&t_pss, &halves, &at);
+		const int pos = at.pos;
+		if (m == 0) continue;
+		pss_refine(g_x0, m, &at);
+		if (at.metric <= 0) continue;
+		late += at.metric * (float)(at.pos - pos);
+		weight += at.metric;
+		sss_offset_add(g_x0, m, &at, c->pci / 3, (c->sf ? 1 : 0) ^ (int)(halves & 1) ? 5 : 0, turn);
+	}
+	if (weight <= 0) return;
+	const float hz = sss_offset_hz(turn);
+	if (scan_diag) P("diag   PCI %d measured: %+.0f Hz (one burst: %+.0f), %+.1f us\n", c->pci, hz, c->cfo_hz, late / weight);
+	if (fabsf(hz - c->cfo_hz) < 3000.0f) c->cfo_hz = hz;
+	c->t_pss = (uint64_t)((int64_t)c->t_pss + llroundf(late / weight * raw_per_cs * cyc_per_raw));
 }
 
 /* Receive trigger bias, as phy10: 7.5 us trigger latency + 1.25 us into the CP. */
@@ -297,7 +339,6 @@ static uint64_t next_sf(uint64_t frame_start, unsigned period, unsigned phase)
 static int read_mib(struct cell *c, uint64_t *frame_start, struct esp_sdr_rx_burst *b, float *cfo, bool *precise)
 {
 	uint64_t first = 0;
-	bool apart = false; /* the prefixes and the PSS disagree: tries 0-3 add up at the PSS's time, 4-7 at theirs */
 	esp_sdr_mib_sum_reset();
 	for (int attempt = 0; attempt < 8; attempt++) {
 		int start, timed, fst, sf, start_cp;
@@ -314,12 +355,7 @@ static int read_mib(struct cell *c, uint64_t *frame_start, struct esp_sdr_rx_bur
 		else esp_sdr_dl_set_cfo(0.0f);
 		struct esp_sdr_mib mib;
 		const bool far = abs(timed - start_cp) > 40;
-		if (attempt == 4 && apart) {
-			esp_sdr_mib_sum_reset();
-			first = 0;
-		}
-		apart |= far;
-		if (!crs_sf0 && far && attempt < 4) start = timed;
+		if (!crs_sf0 && far) start = timed; /* a weak cell's prefixes: noise, or a stronger cell's */
 		if (first == 0) first = at;
 		if (scan_combine) esp_sdr_mib_sum_next((int)((at - first + 5U * cyc_ms) / (10U * cyc_ms)));
 		int mrc = esp_sdr_mib_decode(b->words, (int)b->count, start, &mib);
@@ -510,11 +546,13 @@ static bool real_cell(const struct cell *c)
 static void details(struct cell *c)
 {
 	if (c->layout != CS_FDD_NORMAL) return;
+	measure(c);
 	const int32_t ppb_was = esp_sdr_get_freq_corr_ppb(), ppb = ppb_for(ppb_was, c->cfo_hz, c->khz);
 	if (esp_sdr_set_freq_corr_ppb(ppb) != 0) goto out;
 	sdr_sleep_ms(2);
 	esp_sdr_dl_set_pci(c->pci);
-	uint64_t frame_start = c->t_pss - pss_in_sf - (uint64_t)c->sf * cyc_ms;
+	/* t_pss is by the capture's stamp; its first sample came rx_bias_cycles later, which capture_sf() counts on. */
+	uint64_t frame_start = c->t_pss + rx_bias_cycles - pss_in_sf - (uint64_t)c->sf * cyc_ms;
 	struct esp_sdr_rx_burst b;
 	float cfo = 0;
 	bool precise = false;

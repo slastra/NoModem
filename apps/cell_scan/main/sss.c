@@ -137,6 +137,25 @@ void sss_detect(const float *x, int n, const struct pss_cand *pss, struct sss_hi
 	}
 }
 
+void sss_offset_add(const float *x, int n, const struct pss_cand *pss, int nid1, int sf, float sum[2])
+{
+	float h[62][2], y[62][2], re = 0, im = 0, energy = 0;
+	int8_t d[62];
+	if (!channel(x, n, pss, h) || !tones(x, n, (float)pss->pos - sss_lead[CS_FDD_NORMAL], pss->cfo_hz, y)) return;
+	cs_sss_values(nid1, pss->nid2, sf ? 1 : 0, d);
+	for (int k = 0; k < 62; k++) { /* H conj(Y d): the turn from the SSS to the PSS */
+		const float zr = h[k][0] * y[k][0] + h[k][1] * y[k][1], zi = h[k][1] * y[k][0] - h[k][0] * y[k][1];
+		re += d[k] * zr;
+		im += d[k] * zi;
+		energy += zr * zr + zi * zi;
+	}
+	if (energy <= 0) return;
+	sum[0] += re / sqrtf(energy);
+	sum[1] += im / sqrtf(energy);
+}
+
+float sss_offset_hz(const float sum[2]) { return atan2f(sum[1], sum[0]) / (two_pi * sss_lead[CS_FDD_NORMAL] / CS_FS); }
+
 void sss_sum_add(struct sss_sum *sum, const float *x, int n, const struct pss_cand *pss, int halves)
 {
 	float h[62][2], v[168][2];

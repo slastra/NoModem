@@ -65,6 +65,10 @@ struct sss_sum {
 };
 void sss_sum_add(struct sss_sum *sum, const float *x, int n, const struct pss_cand *pss, int halves);
 void sss_sum_best(const struct sss_sum *sum, struct sss_hit *hit);
+/* The offset of a known cell from the turn between its SSS and PSS, 71 us apart (one symbol's blocks give the PSS's
+ * own estimate: several times coarser), added up over bursts: sum starts at 0. +-7 kHz. */
+void sss_offset_add(const float *x, int n, const struct pss_cand *pss, int nid1, int sf, float sum[2]);
+float sss_offset_hz(const float sum[2]);
 
 /* One root's candidates on a burst decimated at both phases (x1: 8 raw samples later): each refined, the better
  * phase's SSS; the strongest SSS wins. 2: a cell (SSS >= CS_SSS_MIN and 1.8 x the next hypothesis); 1: maybe one
@@ -77,6 +81,7 @@ void sss_sum_best(const struct sss_sum *sum, struct sss_hit *hit);
 #define CS_SUM_N 6
 #define CS_SUM_MIN 0.1f
 #define CS_SUM_RATIO 1.8f
+#define CS_SUM_PAIR 1.5f	/* two cells on one PSS: each against the third best */
 #define CS_PSS_FOLLOW 0.2f	/* a peak worth the sum: 30 ms */
 struct cs_ident {
 	struct pss_cand pss;
