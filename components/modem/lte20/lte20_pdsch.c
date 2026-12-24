@@ -249,8 +249,13 @@ int lte20_pdsch(const struct esp_sdr_rx_span *span, int start, unsigned sf,
 	srsran_cbsegm_t seg;
 	int lo = grant->rb_start, hi = lo;
 
+	for (int p = lo; p-- > 0;) { /* the second slot of a distributed block may start lower */
+		if (grant->prb1[p / 32] & (1U << (p % 32))) lo = p;
+	}
+	hi = lo;
+
 	for (int p = lo; p < L20_NPRB; p++) {
-		if (grant->prb[p / 32] & (1U << (p % 32))) hi = p + 1;
+		if ((grant->prb[p / 32] | grant->prb1[p / 32]) & (1U << (p % 32))) hi = p + 1;
 	}
 	if (!cs->valid || cs->start != start || cs->sf != sf || cfi < 1 || cfi > 3 || hi <= lo || grant->tbs == 0U) {
 		return -EINVAL;
@@ -419,7 +424,7 @@ int lte20_pdsch(const struct esp_sdr_rx_span *span, int start, unsigned sf,
 		const bool crs = has_crs(l), reserved = centre_reserved(sf, l);
 
 		for (int p = lo; p < hi; p++) {
-			if (grant->prb[p / 32] & (1U << (p % 32))) {
+			if ((l < 7 ? grant->prb : grant->prb1)[p / 32] & (1U << (p % 32))) {
 				const unsigned mask = lte20_pdsch_re_mask(L20_NSC, p, reserved, crs, vs3);
 
 				e_bits += qm * __builtin_popcount(mask);
@@ -463,7 +468,7 @@ int lte20_pdsch(const struct esp_sdr_rx_span *span, int start, unsigned sf,
 		/* 16QAM/64QAM: the first data symbol is read twice, first for the constellation's unit. */
 		for (int pass = qm > 2 && l == cfi ? 0 : 1; pass < 2; pass++) {
 			for (int p = lo; p < hi; p++) {
-				if (!(grant->prb[p / 32] & (1U << (p % 32)))) {
+				if (!((l < 7 ? grant->prb : grant->prb1)[p / 32] & (1U << (p % 32)))) {
 					continue;
 				}
 				const unsigned mask = lte20_pdsch_re_mask(L20_NSC, p, reserved, crs, vs3);

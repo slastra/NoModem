@@ -12,6 +12,7 @@
 
 #include "esp_sdr/dl_decode.h"
 #include "lte_phy_internal.h"
+#include "lte20_dvrb.h"
 #include "lte20_priv.h"
 
 enum {
@@ -34,6 +35,7 @@ struct lte_regs l20_regs = {.phich = phich_regs, .pdcch = {pdcch_regs, pdcch_reg
 #endif
 /* DCI 0/1A bits: 28 at 100 PRB, 27 at 75 (none of 36.212's ambiguous sizes). */
 #define dci_bits (15 + L20_RIV_BITS)
+#define dci1c_bits (6 + dci1c_riv_bits(L20_NPRB)) /* 15 and 14 */
 
 #if CONFIG_LTE_PHY_ANY_CELL
 int lte20_cell_set(int pci, int ports, int phich_res, bool phich_ext, int nprb)
@@ -289,7 +291,7 @@ struct search {
 	int8_t (*soft)[cce_bits];        /* per CCE, descrambled; a full-power bit is about 24 */
 	const uint8_t *scramble;         /* the PDCCH scrambling sequence, packed, first bit = MSB */
 	float scale, floor;
-	uint8_t order[2][coded_max];     /* formats 0/1A, format 2 */
+	uint8_t order[3][coded_max];     /* formats 0/1A, format 2, format 1C */
 };
 
 static void cce_gather(struct search *s, int cce)
@@ -334,7 +336,7 @@ static bool decode(const struct search *s, int cce, int level, int nbits, uint8_
 {
 	int16_t acc[coded_max] = {0};
 	uint8_t coded[coded_max];
-	const uint8_t *order = s->order[nbits != dci_bits];
+	const uint8_t *order = s->order[nbits == dci_bits ? 0 : nbits == dci2_bits ? 1 : 2];
 	const int d = nbits + 16, e = level * cce_bits, coded_bits = 3 * d;
 	int32_t agree = 0, total = 0;
 
@@ -345,6 +347,8 @@ static bool decode(const struct search *s, int cce, int level, int nbits, uint8_
 	if (level == 8) {
 		for (int i = 0; i < coded_bits; i++) acc[i] = (int16_t)(acc[i] / 2);
 	}
+	/* The short format 1C repeats more often than the Viterbi's range allows. */
+	for (int i = 0; i < coded_bits; i++) acc[i] = (int16_t)CLAMP(acc[i], -250, 250);
 	viterbi(acc, d, bits, trace);
 	tbcc_encode(bits, d, coded);
 	for (int i = 0; i < coded_bits; i++) {
@@ -359,6 +363,12 @@ static bool decode(const struct search *s, int cce, int level, int nbits, uint8_
 static bool common_rnti(uint16_t rnti)
 {
 	return rnti == 0xffffU || rnti == 0xfffeU || (rnti >= 1U && rnti <= 10U);
+}
+
+/* Read in format 1C too: SIB1 and the other broadcasts, whose redundancy version follows from the frame. */
+static bool rnti_1c(uint16_t rnti)
+{
+	return rnti == 0xffffU;
 }
 
 extern int srsran_ra_tbs_from_idx(uint32_t tbs_idx, uint32_t n_prb);
@@ -381,7 +391,46 @@ static bool prb_done(struct lte20_dl_grant *g)
 		}
 	}
 	g->nprb = (uint8_t)n;
+	memcpy(g->prb1, g->prb, sizeof(g->prb1));
 	return n > 0;
+}
+
+/* A distributed allocation of len virtual blocks: each slot has its own physical ones. */
+static bool prb_distributed(struct lte20_dl_grant *g, bool gap2, int start, int len)
+{
+	uint32_t second[4] = {0};
+
+	if (start < 0 || len < 1 || start + len > dvrb_count(L20_NPRB, gap2)) return false;
+	for (int v = start; v < start + len; v++) {
+		const int p = dvrb_prb(L20_NPRB, gap2, v, 1);
+
+		second[p / 32] |= 1U << (p % 32);
+		prb_set(g, (unsigned)dvrb_prb(L20_NPRB, gap2, v, 0));
+	}
+	(void)prb_done(g);
+	memcpy(g->prb1, second, sizeof(second));
+	return true;
+}
+
+/* 36.212 5.3.3.1.4: QPSK, sizes of 36.213 table 7.1.7.2.3-1. */
+static bool parse_1c(const uint8_t *b, uint16_t rnti, int cce, int level, struct lte20_dl_grant *g)
+{
+	static const uint16_t size[32] = {40, 56, 72, 120, 136, 144, 176, 208, 224, 256, 280, 296, 328, 336, 392, 488,
+					  552, 600, 632, 696, 776, 840, 904, 1000, 1064, 1128, 1224, 1288, 1384, 1480, 1608, 1736};
+	const int r = dci1c_riv_bits(L20_NPRB);
+	int start, len;
+
+	memset(g, 0, sizeof(*g));
+	if (!dci1c_blocks(L20_NPRB, b[0], (int)field(b + 1, r), &start, &len) ||
+	    !prb_distributed(g, b[0], start, len)) return false;
+	g->format = 3;
+	g->rnti = rnti;
+	g->cce = (uint8_t)cce;
+	g->aggregation = (uint8_t)level;
+	g->mcs = (uint8_t)field(b + 1 + r, 5);
+	g->modulation = 2;
+	g->tbs = size[g->mcs];
+	return true;
 }
 
 /* Modulation and block size of a C-RNTI block (36.213 7.1.7): false for a reserved combination. */
@@ -413,13 +462,19 @@ static bool parse_1a(const uint8_t *b, uint16_t rnti, int cce, int level, struct
 	uint32_t start, len;
 	const int r = L20_RIV_BITS;
 
-	if (b[0] != 1U || b[1] != 0U) {
-		return false; /* format 0, or distributed */
+	const bool spread = b[1] != 0U;
+
+	if (b[0] != 1U || (spread && !common_rnti(rnti))) {
+		return false; /* format 0, or a distributed C-RNTI block */
 	}
 	memset(g, 0, sizeof(*g));
 	if (riv_to_rb(field(b + 2, r), (uint32_t)L20_NPRB, &start, &len)) return false;
-	for (unsigned p = start; p < start + len; p++) prb_set(g, p);
-	(void)prb_done(g);
+	if (spread) { /* broadcasts: the NDI bit is the gap */
+		if (!prb_distributed(g, b[10 + r], (int)start, (int)len)) return false;
+	} else {
+		for (unsigned p = start; p < start + len; p++) prb_set(g, p);
+		(void)prb_done(g);
+	}
 	g->format = 1;
 	g->rnti = rnti;
 	g->cce = (uint8_t)cce;
@@ -632,6 +687,7 @@ int lte20_control(const struct esp_sdr_rx_span *span, int start, unsigned sf,
 	}
 	rate_order(dci_bits + 16, s->order[0]);
 	rate_order(dci2_bits + 16, s->order[1]);
+	rate_order(dci1c_bits + 16, s->order[2]);
 	if (have2) l20_fft_wait();
 
 	/* Candidates: common space, then the C-RNTI UE space (36.213 9.1.1). */
@@ -699,6 +755,11 @@ int lte20_control(const struct esp_sdr_rx_span *span, int start, unsigned sf,
 				   parse_0(bits, rnti, list[i].cce, list[i].level, &out->ul)) {
 				out->ul_found = true;
 			}
+		}
+		if (rnti_1c(req->rnti) && want_dl && !out->dl_found &&
+		    decode(s, list[i].cce, list[i].level, dci1c_bits, bits, &rnti, l20.trace) && rnti == req->rnti &&
+		    parse_1c(bits, rnti, list[i].cce, list[i].level, &out->dl)) {
+			out->dl_found = true;
 		}
 		if (two && job.trace == NULL && !out->dl_found &&
 		    decode(s, list[i].cce, list[i].level, dci2_bits, bits, &rnti, l20.trace)) {

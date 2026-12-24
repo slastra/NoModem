@@ -307,8 +307,9 @@ static void read_sib1_20(struct cell *c, uint64_t frame_start, float cfo)
 		uint8_t payload[256];
 		const int len = lte20_rx_block(&cell, sf, 0xffff, payload, sizeof(payload), &control);
 		if (scan_diag)
-			P("diag   SIB1 20 MHz try %d: %d (CFI %d, PCFICH %.2f, SNR %.1f dB)\n", attempt, len, control.cfi,
-			  control.pcfich_quality, control.snr_db);
+			P("diag   SIB1 20 MHz try %d: %d (CFI %d, PCFICH %.2f, SNR %.1f dB) format %d tbs %d prb %d rv %d level %d\n",
+			  attempt, len, control.cfi, control.pcfich_quality, control.snr_db, control.dl_found ? control.dl.format : 0,
+			  control.dl.tbs, control.dl.nprb, control.dl.rv, control.dl.aggregation);
 		c->sib1 = len > 0 && sib1_cell(payload, len, &c->si) == 0;
 		if (len == -ENOMEM) {
 			c->sib1_no_mem = true;

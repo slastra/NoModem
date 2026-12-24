@@ -75,11 +75,12 @@ struct lte20_dl_grant {
 	uint8_t mcs, rv, ndi, harq, tpc;
 	uint8_t modulation;       /* bits per symbol: 2, 4, 6 */
 	uint16_t tbs;             /* transport block bits, without the CRC; 0: MCS 29..31, the block's first DCI tells */
-	uint8_t format;           /* 1: DCI 1A; 2: DCI 2 with one transport block */
+	uint8_t format;           /* 1: DCI 1A; 2: DCI 2 with one transport block; 3: DCI 1C (rv: the caller's to set) */
 	uint8_t precoding;        /* DCI 2 precoding information: 0 transmit diversity, 1..4 one layer (1, 1), (1, -1),
 				   * (1, j), (1, -j); DCI 1A: 0 */
 	bool unsupported;         /* DCI 2 with two transport blocks or a precoding from the UE's report */
 	uint32_t prb[4];          /* the allocation: bit (p % 32) of prb[p / 32] */
+	uint32_t prb1[4];         /* the same in the second slot: other blocks when the allocation is distributed */
 };
 
 struct lte20_ul_grant {

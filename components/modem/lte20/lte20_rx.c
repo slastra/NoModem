@@ -244,5 +244,10 @@ int lte20_rx_block(struct lte20_cell *cell, uint32_t sf_abs, uint16_t rnti, uint
 	ret = lte20_control(&span, start, sf_abs % 10U, &req, control);
 	if (ret != 0) return ret;
 	if (!control->dl_found) return -ENOMSG;
+	if (control->dl.format == 3U) { /* format 1C has no version: SIB1's goes by the frame (36.321 5.3.1) */
+		static const uint8_t rv[4] = {0, 2, 3, 1};
+
+		control->dl.rv = rv[(cell->sfn0 + sf_abs / 10U) / 2U % 4U];
+	}
 	return lte20_pdsch(&span, start, sf_abs % 10U, control, &control->dl, out, cap);
 }
