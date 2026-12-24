@@ -2306,10 +2306,108 @@ int esp_sdr_msg4_from_capture(const uint32_t *words, int n, int start, int subfr
 	return rc < 0 ? rc : crc ? grant.K / 8 - ESP_SDR_RAR_CRC_BYTES : 0;
 }
 
+bool g_mib_flat; /* tests only: every pair weighted the same, as before */
 #if CONFIG_LTE_PHY_ANY_CELL
+/* The MIB over several frames: its 24 bits differ only in the SFN's upper 8 (one more every 4 frames), its 4
+ * scramblings tell the frame of the 4. Each failed try keeps its 120 LLRs per scrambling and port layout; the sum is
+ * tried for every (frame of 4, lower 4 bits of the SFN's upper 8) at the first try. The code and the CRC are linear:
+ * a known change of the SFN is a known set of flipped LLRs. */
+enum { mib_sum_max = 8 };
+static struct {
+	float (*llr)[2][4][120];
+	int n, frame[mib_sum_max];
+	bool open;	/* the next decode's LLRs are kept */
+} mib_sum;
+static bool g_mib_fstd;
+
+void esp_sdr_mib_sum_reset(void)
+{
+	mib_sum.n = 0;
+	mib_sum.open = false;
+}
+
+void esp_sdr_mib_sum_next(int frame)
+{
+	if (!mib_sum.llr) mib_sum.llr = malloc(mib_sum_max * sizeof(*mib_sum.llr));
+	if (!mib_sum.llr || mib_sum.n >= mib_sum_max) return;
+	mib_sum.frame[mib_sum.n] = frame;
+	mib_sum.open = true;
+}
+
+static float *mib_sum_slot(void) { return mib_sum.open ? &mib_sum.llr[mib_sum.n][g_mib_fstd][0][0] : NULL; }
+
+/* The coded bits (tail-biting, as tb_viterbi reads them) of 40 bits. */
+static void mib_code(const uint8_t b[40], uint8_t out[120])
+{
+	unsigned reg = 0;
+	for (int i = 34; i < 40; i++) reg = reg >> 1 | (unsigned)b[i] << 6;
+	for (int i = 0; i < 40; i++) {
+		reg = reg >> 1 | (unsigned)b[i] << 6;
+		out[3 * i] = parity7(reg & 0133U);
+		out[3 * i + 1] = parity7(reg & 0171U);
+		out[3 * i + 2] = parity7(reg & 0165U);
+	}
+}
+
+DL_COLD int esp_sdr_mib_sum_decode(struct esp_sdr_mib *mib, float *quality)
+{
+	static const unsigned mask[3] = {0x0000u, 0xFFFFu, 0x5555u};
+	static const int ports[3] = {1, 2, 4}, bw[8] = {6, 15, 25, 50, 75, 100, -1, -1};
+	uint8_t flip[16][120], bits[40];
+	float llr[120], best = 0;
+	memset(mib, 0, sizeof(*mib));
+	if (mib_sum.n < 2) return 0;
+	pusch_arena_reset();
+	uint64_t *tb = pusch_arena_alloc(sizeof(uint64_t) * 3 * 40);
+	if (!tb) return -13;
+	for (unsigned v = 0; v < 16; v++) {
+		for (int i = 0; i < 24; i++) bits[i] = v << 10 >> (23 - i) & 1U;
+		const unsigned crc = dl_crc16(bits, 24);
+		for (int i = 0; i < 16; i++) bits[24 + i] = crc >> (15 - i) & 1U;
+		mib_code(bits, flip[v]);
+	}
+	for (int h = 0; h < 2 * 4 * 16; h++) {
+		const int fstd = h >> 6, seg0 = h >> 4 & 3, x = h & 15;
+		int used = 0;
+		memset(llr, 0, sizeof(llr));
+		for (int k = 0; k < mib_sum.n; k++) {
+			const int t = seg0 + mib_sum.frame[k] - mib_sum.frame[0], y = x + t / 4;
+			if (y > 15) continue; /* the change reaches the bits left open */
+			const float *in = mib_sum.llr[k][fstd][t & 3];
+			const uint8_t *f = flip[x ^ y];
+			for (int i = 0; i < 120; i++) llr[i] += f[i] ? -in[i] : in[i];
+			used++;
+		}
+		if (used < 2) continue;
+		(void)tb_viterbi(llr, 40, bits, tb, false, NULL);
+		unsigned v = 0, rx = 0;
+		const unsigned crc = dl_crc16(bits, 24);
+		for (int i = 0; i < 24; i++) v = v << 1 | bits[i];
+		for (int i = 0; i < 16; i++) rx = rx << 1 | bits[24 + i];
+		if (v == 0 || (int)(v >> 10 & 15U) != x || bw[v >> 21 & 7U] < 0) continue;
+		for (int q = 0; q < 3; q++) {
+			if ((crc ^ mask[q]) != rx || (ports[q] == 4) != (fstd == 1)) continue;
+			uint8_t code[120];
+			float good = 0, all = 1e-12f;
+			mib_code(bits, code);
+			for (int i = 0; i < 120; i++) good += code[i] ? -llr[i] : llr[i], all += fabsf(llr[i]);
+			if (good / all <= best) continue;
+			best = good / all;
+			const int t = seg0 + mib_sum.frame[mib_sum.n - 1] - mib_sum.frame[0];
+			mib->nprb = bw[v >> 21 & 7U];
+			mib->phich_ext = (int)(v >> 20 & 1U);
+			mib->phich_res = (int)(v >> 18 & 3U);
+			mib->sfn = (int)((((v >> 10 & 0xFFU) + (unsigned)(t / 4)) & 0xFFU) << 2) | (t & 3);
+			mib->ports = ports[q];
+			mib->ok = 1;
+		}
+	}
+	if (quality) *quality = best;
+	return mib->ok;
+}
+
 /* 4 ports: SFBC-FSTD (36.211 6.3.4.3), the pairs alternate between ports 0/2 and 1/3 (2 and 3 from symbol 8). Tried
  * when the 2-port demodulation (also right for 1 port) gives no CRC. */
-static bool g_mib_fstd;
 static int mib_decode_once(const uint32_t* words, int n, int start, struct esp_sdr_mib* mib);
 DL_COLD int esp_sdr_mib_decode(const uint32_t* words, int n, int start, struct esp_sdr_mib* mib)
 {
@@ -2322,12 +2420,15 @@ DL_COLD int esp_sdr_mib_decode(const uint32_t* words, int n, int start, struct e
 			memset(mib, 0, sizeof(*mib));
 			ret = 0;
 		}
+		if (ret == 0 && mib_sum.open) mib_sum.n++;
 	}
+	mib_sum.open = false;
 	return ret;
 }
 #define MIB_DECODE mib_decode_once
 #else
 #define MIB_DECODE esp_sdr_mib_decode
+static float *mib_sum_slot(void) { return NULL; }
 #endif
 
 DL_COLD int MIB_DECODE(const uint32_t* words, int n, int start, struct esp_sdr_mib* mib)
@@ -2386,8 +2487,10 @@ DL_COLD int MIB_DECODE(const uint32_t* words, int n, int start, struct esp_sdr_m
 			}
 #endif
 			float nn = crealf(h0 * conjf(h0) + h1 * conjf(h1)) + 1e-9f;
-			cplxf d0 = (conjf(h0) * r0 + h1 * conjf(r1)) / nn;
-			cplxf d1 = (conjf(h0) * r1 - h1 * conjf(r0)) / nn;
+			/* Not divided by |h|^2: a faded pair must count for less. */
+			const float w = g_mib_flat ? 1.0f / nn : 1.0f;
+			cplxf d0 = (conjf(h0) * r0 + h1 * conjf(r1)) * w;
+			cplxf d1 = (conjf(h0) * r1 - h1 * conjf(r0)) * w;
 			if (m + 4 <= 480) {
 				soft[m++] = crealf(d0); soft[m++] = cimagf(d0);
 				soft[m++] = crealf(d1); soft[m++] = cimagf(d1);
@@ -2418,11 +2521,13 @@ DL_COLD int MIB_DECODE(const uint32_t* words, int n, int start, struct esp_sdr_m
 	}
 	float llr[120];
 	uint8_t bits[40];
+	float *kept = mib_sum_slot();
 	for (int seg = 0; seg < 4; seg++) {
 		srsran_sequence_state_gen_f(&st, 1.0f, seq, 480);       /* segment seg of the 1920 */
 		for (int i = 0; i < 120; i++) acc[i] = 0;
 		for (int e = 0; e < 480; e++) acc[e % 120] += soft[e] * seq[e];
 		for (int i = 0; i < 120; i++) llr[wmap[i]] = acc[i];
+		if (kept) memcpy(kept + 120 * seg, llr, sizeof(llr));
 		(void)tb_viterbi(llr, 40, bits, tb, false, NULL);
 		unsigned crc = dl_crc16(bits, 24);
 		unsigned rx = 0;

@@ -294,6 +294,8 @@ static uint64_t next_sf(uint64_t frame_start, unsigned period, unsigned phase)
  * 1, 0 (none), or -errno. */
 static int read_mib(struct cell *c, uint64_t *frame_start, struct esp_sdr_rx_burst *b, float *cfo, bool *precise)
 {
+	uint64_t first = 0;
+	esp_sdr_mib_sum_reset();
 	for (int attempt = 0; attempt < 8; attempt++) {
 		int start, fst, sf, start_cp;
 		float coh;
@@ -308,6 +310,8 @@ static int read_mib(struct cell *c, uint64_t *frame_start, struct esp_sdr_rx_bur
 		if (crs_sf0) start = esp_sdr_dl_refine_cp_status(b->words, (int)b->count, fst, 400, false, NULL);
 		else esp_sdr_dl_set_cfo(0.0f);
 		struct esp_sdr_mib mib;
+		if (first == 0) first = at;
+		if (scan_combine) esp_sdr_mib_sum_next((int)((at - first + 5U * cyc_ms) / (10U * cyc_ms)));
 		int mrc = esp_sdr_mib_decode(b->words, (int)b->count, start, &mib);
 		const float cfo_try = esp_sdr_dl_get_cfo();
 		const bool used_crs = crs_sf0 && mrc == 1;
@@ -318,6 +322,13 @@ static int read_mib(struct cell *c, uint64_t *frame_start, struct esp_sdr_rx_bur
 				start = start_cp;
 				*precise = false; /* the CRS start lost */
 			}
+		}
+		if (mrc != 1 && scan_combine && (attempt == 3 || attempt == 7)) { /* the tries added up: this frame's SFN */
+			float quality = 0;
+			mrc = esp_sdr_mib_sum_decode(&mib, &quality);
+			if (mrc == 1 && quality < 0.7f) mrc = 0;
+			if (mrc == 1) *precise = false;
+			if (scan_diag) P("diag   MIB from %d tries added up: %d (quality %.2f)\n", attempt + 1, mrc, quality);
 		}
 		if (scan_diag)
 			P("diag   MIB try %d: sync %s (sf %d coherence %.2f, start %d vs %d), cfo %+.0f Hz, decode %d\n", attempt,
@@ -381,6 +392,7 @@ static void read_sib1(struct cell *c, uint64_t frame_start, struct esp_sdr_rx_bu
 		}
 		c->sib1 = parsed == 0;
 	}
+	esp_sdr_si_combine(false); /* other messages must not be added to it */
 }
 
 /* SIB1 of a 15 or 20 MHz cell: lte20's 40 MS/s subframe capture, timed from the MIB's frame (its first capture finds the
@@ -407,6 +419,7 @@ static void read_sib1_20(struct cell *c, uint64_t frame_start, float cfo)
 			break;
 		}
 	}
+	lte20_si_combine(false);
 }
 
 /* Diagnostic: decode the MIB in several consecutive frames and print the SFN sequence (does the tower's SFN
