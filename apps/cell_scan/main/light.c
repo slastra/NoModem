@@ -1,39 +1,53 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
-/* The RGB LED through one RMT channel: 24 symbols fit its memory, so sending needs no refill interrupt. It is only
- * written between captures. The clock is the crystal: the radio may change the others. */
+/* The RGB LED, timed by the CPU's cycle counter: 24 bits, 30 us with interrupts off, and only between captures.
+ * IDF's RMT driver would do it without that, but it takes internal RAM that the scan buffers need. */
 #include <math.h>
+#include <stdbool.h>
+#include <stdint.h>
 
-#include "driver/rmt_encoder.h"
-#include "driver/rmt_tx.h"
+#include "driver/gpio.h"
+#include "esp_attr.h"
+#include "esp_cpu.h"
+#include "esp_rom_sys.h"
+#include "freertos/FreeRTOS.h"
+#include "hal/gpio_ll.h"
 #include "sdkconfig.h"
 
 #include "light.h"
 
 #if CONFIG_CELL_SCAN_LIGHT_GPIO >= 0
-static rmt_channel_handle_t channel;
-static rmt_encoder_handle_t encoder;
+static bool ready;
 
 void light_init(void)
 {
-	const rmt_tx_channel_config_t tx = {.gpio_num = CONFIG_CELL_SCAN_LIGHT_GPIO, .clk_src = RMT_CLK_SRC_XTAL,
-					    .resolution_hz = 10000000, .mem_block_symbols = 48, .trans_queue_depth = 1};
-	const rmt_bytes_encoder_config_t bits = {
-		.bit0 = {.level0 = 1, .duration0 = 3, .level1 = 0, .duration1 = 9},
-		.bit1 = {.level0 = 1, .duration0 = 9, .level1 = 0, .duration1 = 3},
-		.flags.msb_first = 1,
-	};
-	if (rmt_new_tx_channel(&tx, &channel) != ESP_OK) channel = NULL;
-	else if (rmt_new_bytes_encoder(&bits, &encoder) != ESP_OK || rmt_enable(channel) != ESP_OK) channel = NULL;
+	ready = gpio_reset_pin(CONFIG_CELL_SCAN_LIGHT_GPIO) == ESP_OK &&
+		gpio_set_direction(CONFIG_CELL_SCAN_LIGHT_GPIO, GPIO_MODE_OUTPUT) == ESP_OK &&
+		gpio_set_level(CONFIG_CELL_SCAN_LIGHT_GPIO, 0) == ESP_OK;
+	esp_rom_delay_us(300); /* the LED takes a long low as its reset */
 	light_lost();
+}
+
+/* In IRAM: a flash cache miss would stretch a bit. */
+static void IRAM_ATTR send(uint32_t grb, uint32_t us)
+{
+	static portMUX_TYPE lock = portMUX_INITIALIZER_UNLOCKED;
+	const uint32_t shorter = us * 3 / 10, longer = us * 9 / 10, bit = us * 12 / 10;
+	portENTER_CRITICAL(&lock);
+	for (int i = 23; i >= 0; i--) {
+		const uint32_t high = grb >> i & 1 ? longer : shorter, t = esp_cpu_get_cycle_count();
+		gpio_ll_set_level(&GPIO, CONFIG_CELL_SCAN_LIGHT_GPIO, 1);
+		while (esp_cpu_get_cycle_count() - t < high) {
+		}
+		gpio_ll_set_level(&GPIO, CONFIG_CELL_SCAN_LIGHT_GPIO, 0);
+		while (esp_cpu_get_cycle_count() - t < bit) {
+		}
+	}
+	portEXIT_CRITICAL(&lock);
 }
 
 static void put(int r, int g, int b)
 {
-	static uint8_t grb[3]; /* read while it is sent */
-	const rmt_transmit_config_t once = {.loop_count = 0};
-	if (!channel) return;
-	grb[0] = (uint8_t)g, grb[1] = (uint8_t)r, grb[2] = (uint8_t)b;
-	if (rmt_transmit(channel, encoder, grb, sizeof(grb), &once) == ESP_OK) (void)rmt_tx_wait_all_done(channel, 5);
+	if (ready) send((uint32_t)g << 16 | (uint32_t)r << 8 | (uint32_t)b, esp_rom_get_cpu_ticks_per_us());
 }
 #else
 void light_init(void) {}

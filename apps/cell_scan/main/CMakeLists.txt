@@ -4,7 +4,7 @@ set(repo ${CMAKE_CURRENT_LIST_DIR}/../../..)
 # sib1.c and, for 5G, nr.c: plain C, also built on the PC); nr_scan.c: the 5G scan.
 idf_component_register(SRCS "app_main.c" "scan.c" "pss.c" "sss.c" "synth.c" "sib1.c" "nr.c" "nr_scan.c" "light.c" "../../lab_shell.c"
                        INCLUDE_DIRS "." "../.."
-                       REQUIRES esp_sdr sdr_os lte_phy lte20 board_xtal esp_timer esp_driver_rmt)
+                       REQUIRES esp_sdr sdr_os lte_phy lte20 board_xtal esp_timer esp_driver_gpio)
 # lte_phy_internal.h (the PHY worker's start) and srsRAN's headers (nr.c) are not in lte_phy's public include folder.
 target_include_directories(${COMPONENT_LIB} PRIVATE ${repo}/components/common/lte_phy ${repo}/third_party/srsran/include)
 set_source_files_properties(pss.c sss.c synth.c nr.c PROPERTIES COMPILE_OPTIONS "-O2;-ffast-math")
