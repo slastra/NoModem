@@ -33,14 +33,14 @@ static uint16_t pdcch_regs[regs1 + regs2 + regs3];
 struct lte_regs l20_regs = {.phich = phich_regs, .pdcch = {pdcch_regs, pdcch_regs + regs1, pdcch_regs + regs1 + regs2},
 			    .cap = regs3};
 #endif
-/* DCI 0/1A bits: 28 at 100 PRB, 27 at 75 (none of 36.212's ambiguous sizes). */
-#define dci_bits (15 + L20_RIV_BITS)
-#define dci1c_bits (6 + dci1c_riv_bits(L20_NPRB)) /* 15 and 14 */
+/* DCI 0/1A bits: 28 at 100 PRB, 27 at 75; at 25 PRB 15 + 9 = 24 is an ambiguous size (36.212 5.3.3.1.3), zero-padded to 25. */
+#define dci_bits (15 + L20_RIV_BITS + (L20_RIV_BITS == 9 ? 1 : 0))
+#define dci1c_bits dci1c_bits_for(L20_NPRB) /* 15 at 100 PRB, 14 at 75, 12 at 25 */
 
 #if CONFIG_LTE_PHY_ANY_CELL
 int lte20_cell_set(int pci, int ports, int phich_res, bool phich_ext, int nprb)
 {
-	if (nprb != 75 && nprb != 100) return -ENOTSUP;
+	if (nprb != 25 && nprb != 75 && nprb != 100) return -ENOTSUP;
 	const int ret = lte20_init(); /* the bin map follows the width */
 
 	if (ret != 0) return ret;
@@ -417,17 +417,18 @@ static bool parse_1c(const uint8_t *b, uint16_t rnti, int cce, int level, struct
 {
 	static const uint16_t size[32] = {40, 56, 72, 120, 136, 144, 176, 208, 224, 256, 280, 296, 328, 336, 392, 488,
 					  552, 600, 632, 696, 776, 840, 904, 1000, 1064, 1128, 1224, 1288, 1384, 1480, 1608, 1736};
-	const int r = dci1c_riv_bits(L20_NPRB);
+	const bool has_gap = L20_NPRB >= 50, gap2 = has_gap && b[0] != 0U;
+	const int r = dci1c_riv_bits(L20_NPRB), off = has_gap ? 1 : 0;
 	int start, len;
 
 	memset(g, 0, sizeof(*g));
-	if (!dci1c_blocks(L20_NPRB, b[0], (int)field(b + 1, r), &start, &len) ||
-	    !prb_distributed(g, b[0], start, len)) return false;
+	if (!dci1c_blocks(L20_NPRB, gap2, (int)field(b + off, r), &start, &len) ||
+	    !prb_distributed(g, gap2, start, len)) return false;
 	g->format = 3;
 	g->rnti = rnti;
 	g->cce = (uint8_t)cce;
 	g->aggregation = (uint8_t)level;
-	g->mcs = (uint8_t)field(b + 1 + r, 5);
+	g->mcs = (uint8_t)field(b + off + r, 5);
 	g->modulation = 2;
 	g->tbs = size[g->mcs];
 	return true;
@@ -456,7 +457,7 @@ static bool parse_order(const uint8_t *b, struct lte20_control *out)
 	return true;
 }
 
-/* 36.212 5.3.3.1.3 at the cell's width (75 or 100 PRB), FDD. */
+/* 36.212 5.3.3.1.3 at the cell's width (25, 75 or 100 PRB), FDD. */
 static bool parse_1a(const uint8_t *b, uint16_t rnti, int cce, int level, struct lte20_dl_grant *g)
 {
 	uint32_t start, len;
@@ -469,8 +470,8 @@ static bool parse_1a(const uint8_t *b, uint16_t rnti, int cce, int level, struct
 	}
 	memset(g, 0, sizeof(*g));
 	if (riv_to_rb(field(b + 2, r), (uint32_t)L20_NPRB, &start, &len)) return false;
-	if (spread) { /* broadcasts: the NDI bit is the gap */
-		if (!prb_distributed(g, b[10 + r], (int)start, (int)len)) return false;
+	if (spread) { /* broadcasts: at >= 50 PRB the NDI bit is the gap (36.212 5.3.3.1.3); below 50 PRB gap 1 only */
+		if (!prb_distributed(g, L20_NPRB >= 50 && b[10 + r], (int)start, (int)len)) return false;
 	} else {
 		for (unsigned p = start; p < start + len; p++) prb_set(g, p);
 		(void)prb_done(g);
@@ -681,7 +682,7 @@ int lte20_control(const struct esp_sdr_rx_span *span, int start, unsigned sf,
 		for (int m = 0; m < L20_NCRS; m += 4) {
 			p += crealf(cs->h0[m] * conjf(cs->h0[m])) + crealf(cs->h1[m] * conjf(cs->h1[m]));
 		}
-		p /= (float)(L20_NCRS / 4);
+		p /= (float)((L20_NCRS + 3) / 4);
 		s->scale = p > 0.0f ? 64.0f / p : 1.0f;
 		s->floor = 6.0f; /* a full-power bit is about 24 */
 	}

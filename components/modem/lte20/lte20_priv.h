@@ -10,7 +10,7 @@
 typedef float complex cf;
 
 #define L20_NFFT 2048
-/* The cell's PRBs: 100, or 75 or 100 from lte20_cell_set() (any-cell builds); subcarriers and CRS per port and
+/* The cell's PRBs: 100, or 25, 75 or 100 from lte20_cell_set() (any-cell builds); subcarriers and CRS per port and
  * symbol follow. Arrays take the 100 PRB maximum. */
 #if CONFIG_LTE_PHY_ANY_CELL
 extern int l20_nprb;
@@ -22,8 +22,8 @@ extern int l20_nprb;
 #define L20_NCRS (2 * L20_NPRB)
 #define L20_NSC_MAX (12 * LTE20_NPRB)
 #define L20_NCRS_MAX (2 * LTE20_NPRB)
-/* Bits of a localized allocation (RIV), ceil(log2(N (N + 1) / 2)): 13 at 100 PRB, 12 at 75; DCI 0/1A: 15 more. */
-#define L20_RIV_BITS (L20_NPRB > 90 ? 13 : 12)
+/* Bits of a localized allocation (RIV), ceil(log2(N (N + 1) / 2)): 13 at 100 PRB, 12 at 75, 9 at 25. */
+#define L20_RIV_BITS (L20_NPRB > 90 ? 13 : L20_NPRB > 50 ? 12 : 9)
 #define L20_UP 96             /* 30.72 = 40 * 96 / 125 */
 #define L20_DOWN 125
 #define L20_ADV 12            /* FFT window start, 30.72 MS/s samples inside the cyclic prefix */
