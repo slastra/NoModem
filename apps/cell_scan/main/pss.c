@@ -1,27 +1,67 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* PSS search (36.211 6.11.1.1) at 1 MS/s: the three roots against a decimated burst at every lag over +-53.7 kHz,
- * as FFT correlations (the offsets: the reference spectrum moved by 5 bins, 4.88 kHz); then a direct refinement at
- * the winner (block phases: the offset to tens of Hz). Plain C: the same file runs in the PC test. */
+ * as sc16 FFT correlations (the offsets: the reference spectrum moved by 5 bins, 4.88 kHz) split across both cores
+ * when the PHY worker is idle; then a direct float refinement at the winner (block phases: the offset to tens of Hz).
+ * Plain C: the same file runs in the PC test. */
 #include <math.h>
 #include <string.h>
 
 #include "cell_search.h"
 
-void fft1024_fwd(float *data); /* lte_phy (esp-dsp radix 4): forward, in place, natural order */
+#ifdef ESP_PLATFORM
+#include "lte_phy_internal.h"
+#else
+void fft1024_fwd_sc16(int16_t *data); /* lte_phy (esp-dsp radix 2 sc16): forward DFT / 1024, in place, natural order */
+#endif
 
 enum { nfft = 1024, nshift = CS_SHIFTS_WIDE, nblk = 4 };
 static const float two_pi = 6.28318530718f;
 static const int roots[3] = {25, 29, 34};
 
-static float *g_p;	/* [3][nfft][2]: the references' spectra */
-static float *g_w;	/* [nfft][2] work, [nfft][2] conj(X), [nfft] 1 / window energy, [nfft] lag maxima */
+static int16_t *g_p16;	/* [3][nfft][2]: the references' Q15 spectra (12 KB inside mem_p) */
+static float g_pscale[3]; /* scale factor applied to each root's forward DFT into g_p16 */
+static void *g_w;	/* mem_w (24 KB): int16 work0, work1, xc16 (12 KB), then float inv_e, lagmax0, lagmax1 (12 KB) */
 #ifndef CS_REF_LEN	/* NR_PSS_LEN where pss_refs(true) is used */
 #define CS_REF_LEN CS_PSS_LEN
 #endif
 static float g_ref[3][CS_REF_LEN][2];	/* unit energy, decimator response included */
 static int g_len;	/* samples of a reference, at g_fs */
 static float g_fs;
-static int g_dir;	/* +1 when fft1024_fwd puts e^{+j 2 pi 5 n / N} at bin 5 */
+static int g_dir;	/* +1 when fft1024_fwd_sc16 puts e^{+j 2 pi 5 n / N} at bin 5 */
+
+/* In-place radix-2 float DFT for the 3 one-time reference spectra (no float twiddle table in RAM). */
+static void fft1024_ref(float *d, int dir)
+{
+	for (int i = 1, j = 0; i < nfft; i++) {
+		int b = nfft >> 1;
+		for (; j & b; b >>= 1) j ^= b;
+		j ^= b;
+		if (i < j) {
+			const float tr = d[2 * i], ti = d[2 * i + 1];
+			d[2 * i] = d[2 * j], d[2 * i + 1] = d[2 * j + 1];
+			d[2 * j] = tr, d[2 * j + 1] = ti;
+		}
+	}
+	for (int len = 2; len <= nfft; len <<= 1) {
+		const float ang = -(float)dir * two_pi / (float)len;
+		const float wr = cosf(ang), wi = sinf(ang);
+		const int half = len >> 1;
+		for (int i = 0; i < nfft; i += len) {
+			float cr = 1.0f, ci = 0.0f;
+			for (int k = 0; k < half; k++) {
+				const int a = 2 * (i + k), b = 2 * (i + k + half);
+				const float vr = d[b] * cr - d[b + 1] * ci;
+				const float vi = d[b] * ci + d[b + 1] * cr;
+				const float ur = d[a], ui = d[a + 1];
+				d[a] = ur + vr, d[a + 1] = ui + vi;
+				d[b] = ur - vr, d[b + 1] = ui - vi;
+				const float nr = cr * wr - ci * wi;
+				ci = cr * wi + ci * wr;
+				cr = nr;
+			}
+		}
+	}
+}
 
 void nr_mseq(int8_t x[127], int tap, unsigned init)
 {
@@ -54,7 +94,7 @@ float cs_cic_by(float f, int d)
 
 void pss_init(float *mem_p, float *mem_w)
 {
-	g_p = mem_p;
+	g_p16 = (int16_t *)mem_p;
 	g_w = mem_w;
 	pss_refs(false);
 }
@@ -63,6 +103,20 @@ void pss_refs(bool nr)
 {
 	g_len = nr ? NR_PSS_LEN : CS_PSS_LEN;
 	g_fs = nr ? NR_FS : CS_FS;
+	/* Which way a positive offset moves the sc16 FFT's spectrum. */
+	int16_t *probe = (int16_t *)g_w;
+	for (int i = 0; i < nfft; i++) {
+		probe[2 * i] = (int16_t)lrintf(16384.0f * cosf(two_pi * 5.0f * (float)i / nfft));
+		probe[2 * i + 1] = (int16_t)lrintf(16384.0f * sinf(two_pi * 5.0f * (float)i / nfft));
+	}
+	fft1024_fwd_sc16(probe);
+	const int32_t epos = (int32_t)probe[10] * probe[10] + (int32_t)probe[11] * probe[11];
+	const int32_t eneg = (int32_t)probe[2 * (nfft - 5)] * probe[2 * (nfft - 5)] +
+			     (int32_t)probe[2 * (nfft - 5) + 1] * probe[2 * (nfft - 5) + 1];
+	g_dir = epos > eneg ? 1 : -1;
+
+	/* Reference spectra in Q15, scaled to |P[k]| <= 28000 so (xc16 * p16) >> 15 never overflows int16. */
+	float *tmp = (float *)g_w + 3 * nfft; /* top 12 KB of mem_w, float-only */
 	for (int r = 0; r < 3; r++) {
 		float energy = 0;
 		for (int m = 0; m < g_len; m++) {
@@ -81,23 +135,24 @@ void pss_refs(bool nr)
 			energy += re * re + im * im;
 		}
 		const float g = 1.0f / sqrtf(energy);
-		float *p = g_p + 2 * nfft * r;
-		memset(p, 0, sizeof(float) * 2 * nfft);
+		memset(tmp, 0, sizeof(float) * 2 * nfft);
 		for (int m = 0; m < g_len; m++) {
 			g_ref[r][m][0] *= g;
 			g_ref[r][m][1] *= g;
-			p[2 * m] = g_ref[r][m][0];
-			p[2 * m + 1] = g_ref[r][m][1];
+			tmp[2 * m] = g_ref[r][m][0];
+			tmp[2 * m + 1] = g_ref[r][m][1];
 		}
-		fft1024_fwd(p);
+		fft1024_ref(tmp, g_dir);
+		float max2 = 0;
+		for (int k = 0; k < nfft; k++) {
+			const float m2 = tmp[2 * k] * tmp[2 * k] + tmp[2 * k + 1] * tmp[2 * k + 1];
+			if (m2 > max2) max2 = m2;
+		}
+		const float sc = max2 > 0.0f ? 28000.0f / sqrtf(max2) : 1.0f;
+		g_pscale[r] = sc;
+		int16_t *p = g_p16 + 2 * nfft * r;
+		for (int k = 0; k < 2 * nfft; k++) p[k] = (int16_t)lrintf(tmp[k] * sc);
 	}
-	/* Which way a positive offset moves the spectrum. */
-	for (int i = 0; i < nfft; i++) {
-		g_w[2 * i] = cosf(two_pi * 5.0f * (float)i / nfft);
-		g_w[2 * i + 1] = sinf(two_pi * 5.0f * (float)i / nfft);
-	}
-	fft1024_fwd(g_w);
-	g_dir = g_w[10] * g_w[10] + g_w[11] * g_w[11] > 1e3f ? 1 : -1;
 }
 
 int cs_decimate_by(const uint32_t *words, int n, int d, int phase, float *out)
@@ -123,55 +178,139 @@ int cs_decimate_by(const uint32_t *words, int n, int d, int phase, float *out)
 	return count;
 }
 
+struct pss_slice {
+	const int16_t *xc;
+	const float *inv_e;
+	int16_t *work;
+	float *lagmax;
+	float (*best)[2 * nshift + 1];
+	int (*at)[2 * nshift + 1];
+	int lags, center, step, shifts, from, to;
+};
+
+static void pss_run_slice(void *arg)
+{
+	struct pss_slice *sl = arg;
+	const int16_t *xc = sl->xc;
+	const float *inv_e = sl->inv_e;
+	int16_t *work = sl->work;
+	float *lagmax = sl->lagmax;
+	const int lags = sl->lags, n_s = 2 * sl->shifts + 1;
+
+	memset(lagmax, 0, sizeof(float) * (size_t)lags);
+	for (int idx = sl->from; idx < sl->to; idx++) {
+		const int r = idx / n_s, s = (idx % n_s) - sl->shifts;
+		const int16_t *p = g_p16 + 2 * nfft * r;
+		const float inv_p2 = 1.0f / (g_pscale[r] * g_pscale[r]);
+		/* |IFFT(X conj(Q))| = |FFT(conj(X) Q)|, Q = P moved by the offset. */
+		const int shift = g_dir * (sl->center + s * sl->step);
+		const int off = (-shift) & (nfft - 1);
+		const int first = nfft - off;
+		const int16_t *q = p + 2 * off;
+		for (int k = 0; k < first; k++) {
+			const int32_t xr = xc[2 * k], xi = xc[2 * k + 1];
+			const int32_t pr = q[2 * k], pi = q[2 * k + 1];
+			work[2 * k] = (int16_t)((xr * pr - xi * pi + 16384) >> 15);
+			work[2 * k + 1] = (int16_t)((xr * pi + xi * pr + 16384) >> 15);
+		}
+		for (int k = 0; k < off; k++) {
+			const int j = first + k;
+			const int32_t xr = xc[2 * j], xi = xc[2 * j + 1];
+			const int32_t pr = p[2 * k], pi = p[2 * k + 1];
+			work[2 * j] = (int16_t)((xr * pr - xi * pi + 16384) >> 15);
+			work[2 * j + 1] = (int16_t)((xr * pi + xi * pr + 16384) >> 15);
+		}
+		fft1024_fwd_sc16(work);
+		float b = 0;
+		int bl = 0;
+		for (int l = 0; l < lags; l++) {
+			const float vr = (float)work[2 * l], vi = (float)work[2 * l + 1];
+			const float v = (vr * vr + vi * vi) * inv_p2 * inv_e[l];
+			if (v > lagmax[l]) lagmax[l] = v;
+			if (v > b) b = v, bl = l;
+		}
+		sl->best[r][s + nshift] = b;
+		sl->at[r][s + nshift] = bl;
+	}
+}
+
 void pss_search_at(const float *x, int n, int center, int step, int shifts, struct pss_hit *hit)
 {
 	memset(hit, 0, sizeof(*hit));
 	if (n > nfft) n = nfft;
 	if (shifts > nshift) shifts = nshift;
 	const int lags = n - g_len + 1;
-	if (lags <= 0 || !g_p) return;
-	float *work = g_w, *xc = g_w + 2 * nfft, *inv_e = g_w + 4 * nfft, *lagmax = g_w + 5 * nfft;
-	memset(xc, 0, sizeof(float) * 2 * nfft);
-	memcpy(xc, x, sizeof(float) * 2 * n);
-	fft1024_fwd(xc);
-	for (int k = 0; k < nfft; k++) xc[2 * k + 1] = -xc[2 * k + 1];
-	/* 1 / window energy per lag. */
+	if (lags <= 0 || !g_p16) return;
+	int16_t *work0 = (int16_t *)g_w;
+	int16_t *work1 = work0 + 2 * nfft;
+	int16_t *xc16 = work1 + 2 * nfft;
+	float *inv_e = (float *)g_w + 3 * nfft;
+	float *lagmax0 = inv_e + nfft;
+	float *lagmax1 = lagmax0 + nfft;
+	(void)work1;
+	(void)lagmax1;
+
+	/* Block-scale x into int16 (peak 28000), sc16 FFT, then conjugate and rescale to |XC[k]| <= 28000. */
+	float max_x = 0;
+	for (int k = 0; k < 2 * n; k++) {
+		const float a = fabsf(x[k]);
+		if (a > max_x) max_x = a;
+	}
+	if (max_x <= 1e-12f) return;
+	const float sx = 28000.0f / max_x;
+	memset(xc16, 0, sizeof(int16_t) * 2 * nfft);
+	for (int k = 0; k < 2 * n; k++) xc16[k] = (int16_t)lrintf(x[k] * sx);
+	fft1024_fwd_sc16(xc16);
+	int32_t max_xc2 = 0;
+	for (int k = 0; k < nfft; k++) {
+		const int32_t r = xc16[2 * k], im = xc16[2 * k + 1];
+		const int32_t m2 = r * r + im * im;
+		if (m2 > max_xc2) max_xc2 = m2;
+	}
+	if (max_xc2 == 0) return;
+	const float sxc = 28000.0f / sqrtf((float)max_xc2);
+	for (int k = 0; k < nfft; k++) {
+		xc16[2 * k] = (int16_t)lrintf((float)xc16[2 * k] * sxc);
+		xc16[2 * k + 1] = (int16_t)lrintf(-(float)xc16[2 * k + 1] * sxc);
+	}
+	/* inv_xc^2 / window energy per lag (scale-invariant across signal levels). */
+	const float inv_xc = (1024.0f * 32768.0f) / (sx * sxc);
 	float energy = 0, quiet = 1e-9f;	/* below it the running sum is rounding only (silence after a strong part) */
 	for (int k = 0; k < 2 * n; k++) quiet += 1e-5f * x[k] * x[k];
 	for (int m = 0; m < g_len - 1; m++) energy += x[2 * m] * x[2 * m] + x[2 * m + 1] * x[2 * m + 1];
 	for (int l = 0; l < lags; l++) {
 		const float *e = x + 2 * (l + g_len - 1);
 		energy += e[0] * e[0] + e[1] * e[1];
-		inv_e[l] = energy > quiet ? 1.0f / (energy * (float)nfft * (float)nfft) : 0.0f;
+		inv_e[l] = energy > quiet ? (inv_xc / energy) * inv_xc : 0.0f;
 		energy -= x[2 * l] * x[2 * l] + x[2 * l + 1] * x[2 * l + 1];
 	}
-	memset(lagmax, 0, sizeof(float) * lags);
 	float best[3][2 * nshift + 1] = {{0}};
 	int at[3][2 * nshift + 1] = {{0}};
-	for (int r = 0; r < 3; r++) {
-		const float *p = g_p + 2 * nfft * r;
-		for (int s = -shifts; s <= shifts; s++) {
-			/* |IFFT(X conj(Q))| = |FFT(conj(X) Q)|, Q = P moved by the offset. */
-			const int shift = g_dir * (center + s * step);
-			for (int k = 0; k < nfft; k++) {
-				const float *q = p + 2 * ((k - shift) & (nfft - 1));
-				work[2 * k] = xc[2 * k] * q[0] - xc[2 * k + 1] * q[1];
-				work[2 * k + 1] = xc[2 * k] * q[1] + xc[2 * k + 1] * q[0];
-			}
-			fft1024_fwd(work);
-			float b = 0;
-			int bl = 0;
-			for (int l = 0; l < lags; l++) {
-				const float v = (work[2 * l] * work[2 * l] + work[2 * l + 1] * work[2 * l + 1]) * inv_e[l];
-				if (v > lagmax[l]) lagmax[l] = v;
-				if (v > b) b = v, bl = l;
-			}
-			best[r][s + nshift] = b;
-			at[r][s + nshift] = bl;
-		}
+	const int total = 3 * (2 * shifts + 1), mid = total / 2;
+	struct pss_slice s0 = {.xc = xc16, .inv_e = inv_e, .work = work0, .lagmax = lagmax0, .best = best, .at = at,
+			       .lags = lags, .center = center, .step = step, .shifts = shifts, .from = mid, .to = total};
+#ifdef ESP_PLATFORM
+	struct pss_slice s1 = s0;
+	s1.work = work1;
+	s1.lagmax = lagmax1;
+	s1.from = 0;
+	s1.to = mid;
+	(void)sdr_phy_worker_try_join();
+	const bool parallel = mid > 0 && sdr_phy_worker_submit_if_idle(pss_run_slice, &s1);
+	if (!parallel) s0.from = 0;
+#else
+	s0.from = 0;
+#endif
+	pss_run_slice(&s0);
+#ifdef ESP_PLATFORM
+	if (parallel) {
+		sdr_phy_worker_join();
+		for (int l = 0; l < lags; l++)
+			if (lagmax1[l] > lagmax0[l]) lagmax0[l] = lagmax1[l];
 	}
+#endif
 	double floor_sum = 0;
-	for (int l = 0; l < lags; l++) floor_sum += lagmax[l];
+	for (int l = 0; l < lags; l++) floor_sum += lagmax0[l];
 	hit->floor = (float)(floor_sum / lags);
 	int br = 0, bs = 0;
 	for (int r = 0; r < 3; r++)
