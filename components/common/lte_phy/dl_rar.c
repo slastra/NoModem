@@ -2369,6 +2369,16 @@ static void mib_code(const uint8_t b[40], uint8_t out[120])
 	}
 }
 
+/* The part of the soft bits' magnitude that agrees with the code word of bits. */
+static float mib_quality(const float llr[120], const uint8_t bits[40])
+{
+	uint8_t code[120];
+	float good = 0, all = 1e-12f;
+	mib_code(bits, code);
+	for (int i = 0; i < 120; i++) good += code[i] ? -llr[i] : llr[i], all += fabsf(llr[i]);
+	return good / all;
+}
+
 DL_COLD int esp_sdr_mib_sum_decode(struct esp_sdr_mib *mib, float *quality)
 {
 	static const unsigned mask[3] = {0x0000u, 0xFFFFu, 0x5555u};
@@ -2407,12 +2417,9 @@ DL_COLD int esp_sdr_mib_sum_decode(struct esp_sdr_mib *mib, float *quality)
 		if (v == 0 || (int)(v >> 10 & 15U) != x || bw[v >> 21 & 7U] < 0) continue;
 		for (int q = 0; q < 3; q++) {
 			if ((crc ^ mask[q]) != rx || (ports[q] == 4) != (fstd == 1)) continue;
-			uint8_t code[120];
-			float good = 0, all = 1e-12f;
-			mib_code(bits, code);
-			for (int i = 0; i < 120; i++) good += code[i] ? -llr[i] : llr[i], all += fabsf(llr[i]);
-			if (good / all <= best) continue;
-			best = good / all;
+			const float fit = mib_quality(llr, bits);
+			if (fit <= best) continue;
+			best = fit;
 			const int t = seg0 + mib_sum.frame[mib_sum.n - 1] - mib_sum.frame[0];
 			mib->nprb = bw[v >> 21 & 7U];
 			mib->phich_ext = (int)(v >> 20 & 1U);
@@ -2422,6 +2429,7 @@ DL_COLD int esp_sdr_mib_sum_decode(struct esp_sdr_mib *mib, float *quality)
 			mib->ok = 1;
 		}
 	}
+	mib->quality = best;
 	if (quality) *quality = best;
 	return mib->ok;
 }
@@ -2568,6 +2576,9 @@ DL_COLD int MIB_DECODE(const uint32_t* words, int n, int start, struct esp_sdr_m
 				mib->sfn = (int)(((v >> 10) & 0xFF) << 2) | seg;
 				mib->ports = ports[q];
 				mib->ok = 1;
+#if CONFIG_LTE_PHY_ANY_CELL
+				mib->quality = mib_quality(llr, bits);
+#endif
 				return 1;
 			}
 		}

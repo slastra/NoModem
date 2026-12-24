@@ -127,7 +127,8 @@ int esp_sdr_rar_parse(const uint8_t *pdu, size_t len, struct esp_sdr_rar *rars, 
 /* A response may contain a backoff indicator without a RAPID. */
 int esp_sdr_rar_parse_with_backoff(const uint8_t *pdu, size_t len, struct esp_sdr_rar *rars,
 				   size_t capacity, unsigned *backoff_ms);
-struct esp_sdr_mib { int ok, nprb, phich_ext, phich_res, sfn, ports; };
+/* quality (any-cell builds): 0..1, how well the soft bits agree with the code word found; a chance CRC match is low. */
+struct esp_sdr_mib { int ok, nprb, phich_ext, phich_res, sfn, ports; float quality; };
 int esp_sdr_mib_decode(const uint32_t* words, int n, int start, struct esp_sdr_mib* mib);
 /* Any-cell builds: a MIB no single frame gives, from up to 8 failed tries. reset; before each try next(its frame,
  * counted from any of them): the first decode after it is kept when it fails; then sum_decode: 1 and the MIB as of the

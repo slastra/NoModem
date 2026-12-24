@@ -34,7 +34,7 @@ int main(int argc, char **argv)
 	for (int s = -6; s >= -21; s -= 3) {
 		if (only != 99 && s != only) continue;
 		int one[2] = {0}, any[2] = {0}, sum = 0, bad = 0;
-		float qmin = 1;
+		float qmin = 1, qone = 1;
 		for (int t = 0; t < trials; t++) {
 			bool hit[2] = {false, false};
 			int frame = 0, sfn = 0;
@@ -60,6 +60,7 @@ int main(int argc, char **argv)
 					const bool good = ok && m.sfn == sfn && m.nprb == 50 && m.ports == 2;
 					wrong += ok && !good;
 					one[w] += good;
+					if (good && w) qone = fminf(qone, m.quality);
 					hit[w] |= good;
 				}
 			}
@@ -72,12 +73,12 @@ int main(int argc, char **argv)
 			bad += ok && !good;
 			if (good) qmin = fminf(qmin, quality);
 		}
-		printf("%+4d  | %14d%% %8d%% | %13d%% %8d%% | %6d%%  (least %.2f)  %d of %d\n", s, 100 * one[0] / (8 * trials), 100 * one[1] / (8 * trials),
-		       100 * any[0] / trials, 100 * any[1] / trials, 100 * sum / trials, qmin, bad, trials);
+		printf("%+4d  | %14d%% %8d%% | %13d%% %8d%% | %6d%%  (least %.2f)  %d of %d | one frame least %.2f\n", s, 100 * one[0] / (8 * trials), 100 * one[1] / (8 * trials),
+		       100 * any[0] / trials, 100 * any[1] / trials, 100 * sum / trials, qmin, bad, trials, qone);
 	}
 	if (only == 99 || only == 1) {
 		int fake1 = 0, fake = 0;
-		float top = 0;
+		float top = 0, luck = 0;
 		for (int t = 0; t < 5 * trials; t++) {
 			esp_sdr_mib_sum_reset();
 			for (int k = 0; k < 8; k++) {
@@ -87,12 +88,14 @@ int main(int argc, char **argv)
 				take();
 				g_mib_flat = false;
 				esp_sdr_mib_sum_next(2 * k);
-				fake1 += esp_sdr_mib_decode(words, RX_WORDS, START, &m) == 1;
+				/* Several starts in one capture: more chances for the CRC to match by luck. */
+				for (int at = START; at < START + 4000; at += 40)
+					if (esp_sdr_mib_decode(words, RX_WORDS, at, &m) == 1) fake1++, luck = fmaxf(luck, m.quality);
 			}
 			float quality = 0;
 			if (esp_sdr_mib_sum_decode(&m, &quality) == 1) fake++, top = fmaxf(top, quality);
 		}
-		printf("noise: of %d cells, %d MIBs from single frames, %d from the sum (highest quality %.2f)\n", 5 * trials, fake1, fake, top);
+		printf("noise: of %d cells, %d MIBs from single frames (100 starts each; highest quality %.2f), %d from the sum (highest quality %.2f)\n", 5 * trials, fake1, luck, fake, top);
 	}
 	printf("single-frame MIBs that were wrong: %d\n", wrong);
 	return 0;

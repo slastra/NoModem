@@ -339,6 +339,8 @@ static uint64_t next_sf(uint64_t frame_start, unsigned period, unsigned phase)
 static int read_mib(struct cell *c, uint64_t *frame_start, struct esp_sdr_rx_burst *b, float *cfo, bool *precise)
 {
 	uint64_t first = 0;
+	struct { struct esp_sdr_mib mib; int frame; } doubt[8];
+	int doubts = 0;
 	esp_sdr_mib_sum_reset();
 	for (int attempt = 0; attempt < 8; attempt++) {
 		int start, timed, fst, sf, start_cp;
@@ -357,7 +359,8 @@ static int read_mib(struct cell *c, uint64_t *frame_start, struct esp_sdr_rx_bur
 		const bool far = abs(timed - start_cp) > 40;
 		if (!crs_sf0 && far) start = timed; /* a weak cell's prefixes: noise, or a stronger cell's */
 		if (first == 0) first = at;
-		if (scan_combine) esp_sdr_mib_sum_next((int)((at - first + 5U * cyc_ms) / (10U * cyc_ms)));
+		const int frame = (int)((at - first + 5U * cyc_ms) / (10U * cyc_ms));
+		if (scan_combine) esp_sdr_mib_sum_next(frame);
 		int mrc = esp_sdr_mib_decode(b->words, (int)b->count, start, &mib);
 		const float cfo_try = esp_sdr_dl_get_cfo();
 		const bool used_crs = crs_sf0 && mrc == 1;
@@ -374,9 +377,22 @@ static int read_mib(struct cell *c, uint64_t *frame_start, struct esp_sdr_rx_bur
 		if (mrc != 1 && scan_combine && (attempt == 3 || attempt == 7)) { /* the tries added up: this frame's SFN */
 			float quality = 0;
 			mrc = esp_sdr_mib_sum_decode(&mib, &quality);
-			if (mrc == 1 && quality < 0.7f) mrc = 0;
 			if (mrc == 1) *precise = false;
 			if (scan_diag) P("diag   MIB from %d tries added up: %d (quality %.2f)\n", attempt + 1, mrc, quality);
+		}
+		if (mrc == 1 && mib.quality < 0.8f) {
+			/* A 16-bit CRC over this many attempts also matches noise (quality up to 0.76, a weak cell's from 0.72:
+			 * host/mib_sum_test.c). Then a second one must agree, its SFN as many frames on. */
+			bool agree = false;
+			for (int i = 0; i < doubts; i++)
+				agree |= doubt[i].mib.nprb == mib.nprb && doubt[i].mib.ports == mib.ports &&
+					 (doubt[i].mib.sfn + frame - doubt[i].frame - mib.sfn) % 1024 == 0;
+			if (!agree) {
+				if (scan_diag) P("diag   MIB in doubt: %d PRB, SFN %d, quality %.2f\n", mib.nprb, mib.sfn, mib.quality);
+				doubt[doubts].mib = mib;
+				doubt[doubts++].frame = frame;
+				mrc = 0;
+			}
 		}
 		if (scan_diag)
 			P("diag   MIB try %d: sync %s (sf %d coherence %.2f, start %d vs %d, timed %d), cfo %+.0f Hz, decode %d\n", attempt,
